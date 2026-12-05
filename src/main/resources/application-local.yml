@@ -1,0 +1,25 @@
+server:
+  address: 127.0.0.1
+  port: ${SERVER_PORT:9000}
+
+auth:
+  issuer: ${AUTH_ISSUER_URI:http://127.0.0.1:9000}
+  api-audience: ${AUTH_API_AUDIENCE:portfolio-api}
+  admin:
+    username: ${AUTH_ADMIN_USERNAME:admin}
+    password: ${AUTH_ADMIN_PASSWORD:local-admin-password}
+  client:
+    id: ${AUTH_CLIENT_ID:portfolio-admin}
+    secret: ${AUTH_CLIENT_SECRET:local-client-secret}
+    redirect-uri: ${AUTH_CLIENT_REDIRECT_URI:http://127.0.0.1:9001/callback}
+  user-client:
+    id: ${AUTH_USER_CLIENT_ID:portfolio-user}
+    secret: ${AUTH_USER_CLIENT_SECRET:local-user-client-secret}
+    redirect-uri: ${AUTH_USER_CLIENT_REDIRECT_URI:http://127.0.0.1:3000/account/auth/callback}
+  google:
+    client-id: ${GOOGLE_CLIENT_ID:}
+    client-secret: ${GOOGLE_CLIENT_SECRET:}
+  signing-key:
+    location: ${AUTH_SIGNING_KEY_LOCATION:}
+    password: ${AUTH_SIGNING_KEY_PASSWORD:}
+    alias: ${AUTH_SIGNING_KEY_ALIAS:auth-signing}
