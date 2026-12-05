@@ -1,0 +1,24 @@
+server:
+  port: ${SERVER_PORT}
+
+auth:
+  issuer: ${AUTH_ISSUER_URI}
+  api-audience: ${AUTH_API_AUDIENCE}
+  admin:
+    username: ${AUTH_ADMIN_USERNAME}
+    password: ${AUTH_ADMIN_PASSWORD}
+  client:
+    id: ${AUTH_CLIENT_ID}
+    secret: ${AUTH_CLIENT_SECRET}
+    redirect-uri: ${AUTH_CLIENT_REDIRECT_URI}
+  user-client:
+    id: ${AUTH_USER_CLIENT_ID}
+    secret: ${AUTH_USER_CLIENT_SECRET}
+    redirect-uri: ${AUTH_USER_CLIENT_REDIRECT_URI}
+  google:
+    client-id: ${GOOGLE_CLIENT_ID}
+    client-secret: ${GOOGLE_CLIENT_SECRET}
+  signing-key:
+    location: ${AUTH_SIGNING_KEY_LOCATION}
+    password: ${AUTH_SIGNING_KEY_PASSWORD}
+    alias: ${AUTH_SIGNING_KEY_ALIAS}
