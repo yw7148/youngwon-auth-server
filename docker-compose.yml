@@ -1,0 +1,19 @@
+services:
+  oracle:
+    image: gvenzl/oracle-free:slim-faststart
+    ports:
+      - "127.0.0.1:1522:1521"
+    environment:
+      ORACLE_PASSWORD: local-oracle-password
+      APP_USER: auth_server
+      APP_USER_PASSWORD: local-auth-db-password
+    volumes:
+      - auth-data:/opt/oracle/oradata
+    healthcheck:
+      test: ["CMD", "healthcheck.sh"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+volumes:
+  auth-data:

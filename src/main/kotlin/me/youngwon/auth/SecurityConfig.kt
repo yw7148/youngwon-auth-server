@@ -14,14 +14,11 @@ import org.springframework.core.annotation.Order
 import org.springframework.core.env.Environment
 import org.springframework.core.io.ResourceLoader
 import org.springframework.http.MediaType
-import org.springframework.http.HttpStatus
 import org.springframework.security.authentication.AnonymousAuthenticationToken
 import org.springframework.security.config.Customizer.withDefaults
 import org.springframework.security.config.annotation.web.builders.HttpSecurity
 import org.springframework.security.config.annotation.web.configuration.OAuth2AuthorizationServerConfiguration
 import org.springframework.security.core.Authentication
-import org.springframework.security.core.authority.SimpleGrantedAuthority
-import org.springframework.security.core.userdetails.User
 import org.springframework.security.crypto.factory.PasswordEncoderFactories
 import org.springframework.security.crypto.password.PasswordEncoder
 import org.springframework.security.oauth2.client.oidc.userinfo.OidcUserRequest
@@ -30,6 +27,7 @@ import org.springframework.security.oauth2.client.userinfo.OAuth2UserService
 import org.springframework.security.oauth2.core.AuthorizationGrantType
 import org.springframework.security.oauth2.core.ClientAuthenticationMethod
 import org.springframework.security.oauth2.core.OAuth2Error
+import org.springframework.security.oauth2.core.OAuth2AuthenticationException
 import org.springframework.security.oauth2.core.oidc.OidcScopes
 import org.springframework.security.oauth2.core.oidc.endpoint.OidcParameterNames
 import org.springframework.security.oauth2.core.oidc.user.OidcUser
@@ -48,17 +46,17 @@ import org.springframework.security.oauth2.server.authorization.settings.ClientS
 import org.springframework.security.oauth2.server.authorization.settings.TokenSettings
 import org.springframework.security.oauth2.server.authorization.token.JwtEncodingContext
 import org.springframework.security.oauth2.server.authorization.token.OAuth2TokenCustomizer
-import org.springframework.security.provisioning.InMemoryUserDetailsManager
 import org.springframework.security.web.SecurityFilterChain
-import org.springframework.security.web.authentication.HttpStatusEntryPoint
 import org.springframework.security.web.authentication.LoginUrlAuthenticationEntryPoint
-import org.springframework.security.web.util.matcher.AndRequestMatcher
 import org.springframework.security.web.util.matcher.MediaTypeRequestMatcher
 import java.security.KeyStore
 import java.time.Duration
 
 @Configuration
-class SecurityConfig(private val properties: AuthProperties) {
+class SecurityConfig(
+    private val properties: AuthProperties,
+    private val users: AuthUserRepository,
+) {
     @Bean
     @Order(1)
     fun authorizationServerChain(http: HttpSecurity): SecurityFilterChain {
@@ -77,23 +75,8 @@ class SecurityConfig(private val properties: AuthProperties) {
         }
         http.authorizeHttpRequests { it.anyRequest().authenticated() }
         http.exceptionHandling {
-            val googleEntryPoint = if (properties.google != null) {
-                LoginUrlAuthenticationEntryPoint("/oauth2/authorization/google")
-            } else {
-                HttpStatusEntryPoint(HttpStatus.SERVICE_UNAVAILABLE)
-            }
             it.defaultAuthenticationEntryPointFor(
-                googleEntryPoint,
-                AndRequestMatcher(
-                    MediaTypeRequestMatcher(MediaType.TEXT_HTML),
-                    { request ->
-                        request.servletPath == "/oauth2/authorize" &&
-                            request.getParameter("client_id") == properties.userClient.id
-                    },
-                ),
-            )
-            it.defaultAuthenticationEntryPointFor(
-                LoginUrlAuthenticationEntryPoint("/login"),
+                LoginUrlAuthenticationEntryPoint("/oauth2/authorization/google"),
                 MediaTypeRequestMatcher(MediaType.TEXT_HTML),
             )
         }
@@ -108,28 +91,15 @@ class SecurityConfig(private val properties: AuthProperties) {
         googleUserService: OAuth2UserService<OidcUserRequest, OidcUser>,
     ): SecurityFilterChain {
         http.authorizeHttpRequests { it.anyRequest().authenticated() }
-        http.formLogin(withDefaults())
-        if (properties.google != null) {
-            http.oauth2Login { login ->
-                login.clientRegistrationRepository(googleRegistrations)
-                login.userInfoEndpoint { it.oidcUserService(googleUserService) }
-            }
+        http.oauth2Login { login ->
+            login.clientRegistrationRepository(googleRegistrations)
+            login.userInfoEndpoint { it.oidcUserService(googleUserService) }
         }
         return http.build()
     }
 
     @Bean
     fun passwordEncoder(): PasswordEncoder = PasswordEncoderFactories.createDelegatingPasswordEncoder()
-
-    @Bean
-    fun adminUser(encoder: PasswordEncoder): InMemoryUserDetailsManager {
-        val admin = properties.admin
-        val user = User.withUsername(admin.username)
-            .password(encoder.encode(admin.password))
-            .roles(ADMIN_ROLE)
-            .build()
-        return InMemoryUserDetailsManager(user)
-    }
 
     @Bean
     fun registeredClients(encoder: PasswordEncoder): InMemoryRegisteredClientRepository =
@@ -154,14 +124,19 @@ class SecurityConfig(private val properties: AuthProperties) {
         val request = context.getAuthentication<OAuth2AuthorizationCodeRequestAuthenticationToken>()
         val principal = request.principal as? Authentication ?: return
         if (!principal.isAuthenticated || principal is AnonymousAuthenticationToken) return
-        val role = if (context.registeredClient.clientId == properties.client.id) ADMIN_ROLE else USER_ROLE
-        if (SimpleGrantedAuthority("ROLE_$role") !in principal.authorities) {
+        val role = requiredRole(context.registeredClient.clientId)
+        if (role !in currentRoles(principal)) {
             throw OAuth2AuthorizationCodeRequestAuthenticationException(
                 OAuth2Error("access_denied"),
                 request,
             )
         }
     }
+
+    private fun requiredRole(clientId: String): String = if (clientId == properties.client.id) ADMIN_ROLE else USER_ROLE
+
+    private fun currentRoles(principal: Authentication): Set<String> =
+        (principal.principal as? GoogleUser)?.let { users.rolesFor(it.subject) }.orEmpty()
 
     @Bean
     fun authorizationServerSettings(): AuthorizationServerSettings =
@@ -172,10 +147,12 @@ class SecurityConfig(private val properties: AuthProperties) {
         val principal = context.getPrincipal<Authentication>()
         if (context.tokenType == OAuth2TokenType.ACCESS_TOKEN) {
             context.claims.audience(listOf(properties.apiAudience))
-            val role = if (context.registeredClient.clientId == properties.client.id) ADMIN_ROLE else USER_ROLE
-            if (SimpleGrantedAuthority("ROLE_$role") in principal.authorities) {
-                context.claims.claim("roles", listOf(role))
+            val role = requiredRole(context.registeredClient.clientId)
+            val roles = currentRoles(principal)
+            if (role !in roles) {
+                throw OAuth2AuthenticationException(OAuth2Error("invalid_grant"))
             }
+            context.claims.claim("roles", if (role == ADMIN_ROLE) roles.sorted() else listOf(USER_ROLE))
         } else if (context.tokenType.value == OidcParameterNames.ID_TOKEN && OidcScopes.EMAIL in context.authorizedScopes) {
             val user = principal.principal as? GoogleUser ?: return@OAuth2TokenCustomizer
             context.claims.claim("email", user.email)
