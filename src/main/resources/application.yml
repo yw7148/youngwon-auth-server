@@ -1,12 +1,17 @@
 server:
   port: ${SERVER_PORT}
 
+spring:
+  datasource:
+    url: ${AUTH_DB_URL}
+    username: ${AUTH_DB_USER}
+    password: ${AUTH_DB_PASSWORD}
+  flyway:
+    validate-on-migrate: true
+
 auth:
   issuer: ${AUTH_ISSUER_URI}
   api-audience: ${AUTH_API_AUDIENCE}
-  admin:
-    username: ${AUTH_ADMIN_USERNAME}
-    password: ${AUTH_ADMIN_PASSWORD}
   client:
     id: ${AUTH_CLIENT_ID}
     secret: ${AUTH_CLIENT_SECRET}

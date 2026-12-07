@@ -19,10 +19,13 @@ import org.springframework.security.oauth2.core.oidc.user.OidcUser
 import java.io.Serializable
 
 @Configuration
-class GoogleLoginConfig(private val properties: AuthProperties) {
+class GoogleLoginConfig(
+    private val properties: AuthProperties,
+    private val users: AuthUserRepository,
+) {
     @Bean
     fun googleRegistrations(): ClientRegistrationRepository {
-        val google = properties.google ?: return ClientRegistrationRepository { null }
+        val google = properties.google
         val registration = ClientRegistration.withRegistrationId("google")
             .clientId(google.clientId)
             .clientSecret(google.clientSecret)
@@ -50,14 +53,17 @@ class GoogleLoginConfig(private val properties: AuthProperties) {
             if (user.emailVerified != true || user.email.isNullOrBlank()) {
                 throw OAuth2AuthenticationException(OAuth2Error("invalid_user"), "A verified Google email is required.")
             }
-            GoogleUser(user)
+            if (user.subject.isNullOrBlank()) {
+                throw OAuth2AuthenticationException(OAuth2Error("invalid_user"), "A valid Google subject is required.")
+            }
+            GoogleUser(user, users.registerGoogleUser(user.subject, user.email))
         }
     }
 }
 
-class GoogleUser(private val user: OidcUser) : OidcUser by user, Serializable {
+class GoogleUser(private val user: OidcUser, private val roles: Set<String>) : OidcUser by user, Serializable {
     override fun getName(): String = "google:${user.subject}"
 
     override fun getAuthorities(): Collection<GrantedAuthority> =
-        listOf(SimpleGrantedAuthority("ROLE_USER"))
+        roles.map { SimpleGrantedAuthority("ROLE_$it") }
 }

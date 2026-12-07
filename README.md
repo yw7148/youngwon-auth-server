@@ -1,22 +1,24 @@
 # Youngwon Auth Server
 
-`youngwon.me` 서비스의 OpenID Connect 발급자입니다. 관리자는 로컬 계정으로, 일반 사용자는 Google OIDC로 인증합니다. Java 17, Kotlin 2.2.21, Gradle 8.14.4, Spring Boot 4.0.3을 사용합니다.
+`youngwon.me` 서비스의 OpenID Connect 발급자입니다. Google OIDC로 사용자를 인증하고 Oracle DB에서 회원 및 역할을 관리합니다. Java 17, Kotlin 2.2.21, Gradle 8.14.4, Spring Boot 4.0.3을 사용합니다.
 
 ## 로컬 실행
 
 ```sh
 ./gradlew clean test bootJar
+docker compose up -d --wait
 SPRING_PROFILES_ACTIVE=local ./gradlew bootRun
 ```
 
-`local` 프로필은 `127.0.0.1`에서 요청을 받습니다. 로컬 기본값은 다음과 같습니다.
+`local` 프로필은 `127.0.0.1`에서 요청을 받습니다. 실행 전에 로컬 Google OAuth 클라이언트의 `GOOGLE_CLIENT_ID`와 `GOOGLE_CLIENT_SECRET`을 설정합니다. Flyway가 로컬 Oracle DB의 테이블을 초기화합니다. 로컬 기본값은 다음과 같습니다.
 
 | 항목 | 값 |
 | --- | --- |
 | Issuer | `http://127.0.0.1:9000` |
 | Discovery | `http://127.0.0.1:9000/.well-known/openid-configuration` |
 | JWKS | `http://127.0.0.1:9000/oauth2/jwks` |
-| 관리자 계정 | `admin` / `local-admin-password` |
+| DB | `jdbc:oracle:thin:@localhost:1522/FREEPDB1` |
+| DB 계정 | `auth_server` / `local-auth-db-password` |
 | 테스트 클라이언트 | `portfolio-admin` / `local-client-secret` |
 | Redirect URI | `http://127.0.0.1:9001/callback` |
 | 클라이언트 인증 | `client_secret_basic` |
@@ -27,14 +29,14 @@ SPRING_PROFILES_ACTIVE=local ./gradlew bootRun
 
 ## Gateway 토큰 계약
 
-Gateway와 포트폴리오 API는 OIDC discovery가 알려주는 JWKS로 Bearer 액세스 토큰의 RS256 서명을 확인하고 아래 클레임을 검증합니다.
+Gateway는 OIDC discovery가 알려주는 JWKS로 Bearer 액세스 토큰의 RS256 서명을 확인하고 아래 클레임을 검증합니다.
 
 | 클레임 | 로컬 액세스 토큰 | 검증 |
 | --- | --- | --- |
 | `iss` | `http://127.0.0.1:9000` | 설정한 issuer와 정확히 일치해야 합니다. |
 | `aud` | `"portfolio-api"` | 문자열 또는 배열에서 설정한 API audience와 정확히 일치하는 값을 확인합니다. |
 | `exp` | 발급 시각으로부터 5분 | 현재 시각을 기준으로 만료 여부를 확인합니다. |
-| `roles` | `["ADMIN"]` 또는 `["USER"]` | 관리자 경로는 이 배열에 `ADMIN`이 있는 경우에만 허용합니다. |
+| `roles` | `["USER"]`, `["ADMIN"]` 또는 `["ADMIN", "USER"]` | 관리자 경로는 이 배열에 `ADMIN`이 있는 경우에만 허용합니다. |
 
 ID 토큰의 `aud`는 클라이언트 ID입니다. API 요청에는 `access_token`을 사용합니다.
 
@@ -44,19 +46,33 @@ Google OAuth 웹 클라이언트를 생성하고 Auth Server의 콜백 URL을 �
 로컬 주소는 `http://127.0.0.1:9000/login/oauth2/code/google`이며, 운영 주소는
 설정한 issuer의 `/login/oauth2/code/google`입니다.
 
-`GOOGLE_CLIENT_ID`와 `GOOGLE_CLIENT_SECRET`을 Auth Server에 주입하면
-일반 사용자 클라이언트의 로그인 요청이 Google로 연결됩니다. Google ID 토큰의
-서명, issuer, audience, nonce는 Spring Security가 검증합니다. 확인된 이메일을
-가진 사용자에게 `google:<Google sub>` 식별자를 할당하고 자체 발급 토큰에
-`USER` 권한을 부여합니다. 로컬 관리자는 `ADMIN` 권한을 가집니다.
+일반 사용자와 관리자 클라이언트의 로그인 요청이 모두 Google로 연결됩니다. Google ID 토큰은 Spring Security가 검증합니다. 확인된 이메일과 안정적인 Google `sub`로 사용자를 식별하고, 신규 계정에는 DB에서 `USER`를 부여합니다. 서비스 토큰의 subject 형식은 `google:<Google sub>`를 유지합니다.
 
-일반 사용자와 관리자 클라이언트는 각 계정의 역할과 일치해야 합니다. 동일한
-역할의 로그인에서는 Auth Server 세션을 재사용할 수 있습니다. 다른 역할의
-계정으로 전환할 때는 Auth Server의 `/logout`에서 로그아웃한 후 다시 로그인합니다.
+`USER`와 `ADMIN` 역할은 독립적으로 부여할 수 있습니다. 일반 사용자 클라이언트는 `USER` 권한의 토큰을, 관리자 클라이언트는 `ADMIN`이 있고 DB에 등록된 역할을 포함한 토큰을 받습니다. 동일한 계정은 로그인 세션을 재사용할 수 있습니다. 인가 코드 요청과 토큰 발급 시 현재 DB 권한을 다시 확인하며, 이미 발급된 토큰은 만료(5분)까지 유효합니다.
 
-로컬에서는 Google 설정을 둘 다 비워 관리자 로그인만 검증할 수 있습니다.
-운영에서는 Google 설정도 필수입니다. Google 계정 식별자는 현재 Google의
-안정적인 subject에서 결정하고, 인증과 사용자 세션은 메모리에 유지합니다.
+## 회원 및 권한 스키마
+
+Flyway의 `V1__create_users_and_roles.sql`은 운영과 로컬의 Auth Server DB 스키마를 동일하게 초기화합니다.
+
+| 테이블 | 용도 |
+| --- | --- |
+| `auth_users` | 회원 ID, 고유 Google `sub`, 이메일과 로그인 시각 |
+| `auth_roles` | `USER`, `ADMIN` 역할 정의 |
+| `auth_user_roles` | 회원과 역할의 다대다 매핑 |
+
+최초 관리자 계정은 일반 사용자로 Google 로그인한 뒤, DB 운영자가 검증된 계정의 `google_sub`에 `ADMIN` 역할을 부여합니다. 예를 들어 로컬에서는 `auth_server`로 접속해 아래 SQL을 실행합니다.
+
+```sql
+SELECT id, google_sub, email FROM auth_users ORDER BY id;
+
+INSERT INTO auth_user_roles (user_id, role_id)
+SELECT u.id, r.id
+FROM auth_users u CROSS JOIN auth_roles r
+WHERE u.google_sub = :verified_google_sub AND r.name = 'ADMIN';
+COMMIT;
+```
+
+등록 과정에서는 이메일이나 Google 측 roles 클레임을 관리자 권한의 기준으로 사용하지 않습니다. 최초 관리자와 권한 변경은 운영 DB 관리자 절차에서 처리합니다. 운영 스키마 사용자 자체는 Terraform에서 준비하며, GitOps에서는 `AUTH_DB_URL`, `AUTH_DB_USER`, `AUTH_DB_PASSWORD`를 OCI Vault로 주입합니다.
 
 ## PKCE 로그인 재현
 
@@ -80,7 +96,7 @@ NONCE=$(openssl rand -hex 16)
 printf '%s\n' "$ISSUER_URI/oauth2/authorize?response_type=code&client_id=$CLIENT_ID&scope=openid&redirect_uri=$REDIRECT_URI&state=$STATE&nonce=$NONCE&code_challenge=$CODE_CHALLENGE&code_challenge_method=S256"
 ```
 
-출력된 URL을 브라우저에서 열고 관리자 계정으로 로그인합니다. 주소 표시줄의 callback URL에서 `state`가 위의 `$STATE`와 일치하는지 확인하고 `code`를 복사합니다. 9001 포트에 콜백 서버를 띄우지 않았다면 브라우저에 연결 오류가 표시되며 주소 표시줄에서 URL을 확인할 수 있습니다.
+출력된 URL을 브라우저에서 열고 DB에서 `ADMIN`을 부여한 Google 계정으로 로그인합니다. 주소 표시줄의 callback URL에서 `state`가 위의 `$STATE`와 일치하는지 확인하고 `code`를 복사합니다. 9001 포트에 콜백 서버를 띄우지 않았다면 브라우저에 연결 오류가 표시되며 주소 표시줄에서 URL을 확인할 수 있습니다.
 
 ```sh
 CODE='브라우저에서 복사한 code'
@@ -92,7 +108,7 @@ curl --fail-with-body --user "$CLIENT_ID:$CLIENT_SECRET" \
   "$ISSUER_URI/oauth2/token"
 ```
 
-응답에는 `id_token`과 `access_token`이 포함됩니다. 통합 테스트는 로그인 폼 제출과 코드 교환을 실제 HTTP로 재현하고, JWKS로 두 토큰의 서명과 액세스 토큰의 issuer, audience, 만료와 권한을 확인합니다.
+응답에는 `id_token`과 `access_token`이 포함됩니다. 통합 테스트는 Google OIDC 테스트 서버와 Docker Oracle DB를 사용해 실제 HTTP 로그인, PKCE, JWT 검증 및 DB 기반 권한 부여·회수를 확인합니다.
 
 ## 외부 설정
 
@@ -103,8 +119,9 @@ curl --fail-with-body --user "$CLIENT_ID:$CLIENT_SECRET" \
 | `SERVER_PORT` | 서버가 요청을 받는 포트 |
 | `AUTH_ISSUER_URI` | 외부에서 접근하는 issuer URL |
 | `AUTH_API_AUDIENCE` | 액세스 토큰 audience |
-| `AUTH_ADMIN_USERNAME` | 관리자 계정 이름 |
-| `AUTH_ADMIN_PASSWORD` | 관리자 계정 비밀번호 |
+| `AUTH_DB_URL` | Auth Server 스키마 JDBC URL |
+| `AUTH_DB_USER` | Auth Server 전용 DB 사용자 |
+| `AUTH_DB_PASSWORD` | Auth Server 전용 DB 비밀번호 |
 | `AUTH_CLIENT_ID` | 등록할 클라이언트 ID |
 | `AUTH_CLIENT_SECRET` | 등록할 클라이언트 시크릿 |
 | `AUTH_CLIENT_REDIRECT_URI` | 등록할 정확한 콜백 URL |

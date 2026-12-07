@@ -2,12 +2,15 @@ server:
   address: 127.0.0.1
   port: ${SERVER_PORT:9000}
 
+spring:
+  datasource:
+    url: ${AUTH_DB_URL:jdbc:oracle:thin:@localhost:1522/FREEPDB1}
+    username: ${AUTH_DB_USER:auth_server}
+    password: ${AUTH_DB_PASSWORD:local-auth-db-password}
+
 auth:
   issuer: ${AUTH_ISSUER_URI:http://127.0.0.1:9000}
   api-audience: ${AUTH_API_AUDIENCE:portfolio-api}
-  admin:
-    username: ${AUTH_ADMIN_USERNAME:admin}
-    password: ${AUTH_ADMIN_PASSWORD:local-admin-password}
   client:
     id: ${AUTH_CLIENT_ID:portfolio-admin}
     secret: ${AUTH_CLIENT_SECRET:local-client-secret}

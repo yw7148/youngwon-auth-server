@@ -8,15 +8,13 @@ class AuthProperties(environment: Environment) {
     init {
         // Reject a blank port before the embedded server can select its default.
         environment.requireNonBlank("server.port")
+        environment.requireNonBlank("spring.datasource.url")
+        environment.requireNonBlank("spring.datasource.username")
+        environment.requireNonBlank("spring.datasource.password")
     }
 
     val issuer = environment.requireNonBlank("auth.issuer")
     val apiAudience = environment.requireNonBlank("auth.api-audience")
-
-    val admin = Admin(
-        username = environment.requireNonBlank("auth.admin.username"),
-        password = environment.requireNonBlank("auth.admin.password"),
-    )
 
     val client = Client(
         id = environment.requireNonBlank("auth.client.id"),
@@ -30,20 +28,15 @@ class AuthProperties(environment: Environment) {
         redirectUri = environment.requireNonBlank("auth.user-client.redirect-uri"),
     )
 
-    val google: Google? = run {
+    val google: Google = run {
         val id = environment.getRequiredProperty("auth.google.client-id")
         val secret = environment.getRequiredProperty("auth.google.client-secret")
-        if (environment.matchesProfiles("local") && id.isBlank() && secret.isBlank()) {
-            null
-        } else {
-            require(id.isNotBlank() && secret.isNotBlank()) { "Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET." }
-            Google(id, secret)
-        }
+        require(id.isNotBlank() && secret.isNotBlank()) { "Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET." }
+        Google(id, secret)
     }
 
     init {
         require(client.id != userClient.id) { "Administrator and user client IDs must differ." }
-        require(!admin.username.startsWith("google:")) { "The google: subject namespace is reserved." }
     }
 
     val signingKey = SigningKey(
@@ -51,8 +44,6 @@ class AuthProperties(environment: Environment) {
         password = environment.getRequiredProperty("auth.signing-key.password"),
         alias = environment.requireNonBlank("auth.signing-key.alias"),
     )
-
-    class Admin(val username: String, val password: String)
 
     class Client(val id: String, val secret: String, val redirectUri: String)
 
