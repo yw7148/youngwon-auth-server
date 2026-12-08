@@ -6,3 +6,4 @@ build/
 .DS_Store
 .env
 *.p12
+.cloudflare/

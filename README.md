@@ -143,3 +143,7 @@ keytool -genkeypair -alias auth-signing -keyalg RSA -keysize 2048 \
 ```
 
 로컬 프로필에서 키스토어를 생략하면 시작 시 RSA 키를 생성하므로 재시작하면 이전 토큰의 서명을 확인할 수 없습니다. 로그인 세션과 인증 코드는 메모리에 저장됩니다.
+
+## 컨테이너 릴리스
+
+버전 태그를 푸시하면 테스트 후 Docker Hub의 `yw7148/youngwon-auth-server`에 버전 태그와 `latest`를 게시합니다. GitHub Actions의 `prod` 환경에 `DOCKERHUB_USERNAME`과 이미지 쓰기 권한이 있는 `DOCKERHUB_TOKEN`을 설정합니다. 이미지는 `linux/amd64`와 `linux/arm64`를 지원합니다.
