@@ -6,7 +6,7 @@ import org.springframework.stereotype.Repository
 import org.springframework.transaction.annotation.Transactional
 
 @Repository
-class AuthUserRepository(private val jdbc: JdbcTemplate) {
+class AuthUserRepository(private val jdbc: JdbcTemplate, private val properties: AuthProperties) {
     @Transactional
     fun registerGoogleUser(subject: String, email: String): Set<String> {
         if (updateLogin(subject, email) == 0) {
@@ -28,6 +28,18 @@ class AuthUserRepository(private val jdbc: JdbcTemplate) {
             } else {
                 updateLogin(subject, email)
             }
+        }
+        if (properties.adminGoogleSubject.isNotEmpty() && subject == properties.adminGoogleSubject) {
+            jdbc.update(
+                """
+                INSERT INTO auth_user_roles (user_id, role_id)
+                SELECT u.id, r.id FROM auth_users u CROSS JOIN auth_roles r
+                WHERE u.google_sub = ? AND r.name = 'ADMIN'
+                  AND NOT EXISTS (
+                    SELECT 1 FROM auth_user_roles ur WHERE ur.user_id = u.id AND ur.role_id = r.id
+                  )
+                """.trimIndent(), subject,
+            )
         }
         return rolesFor(subject)
     }

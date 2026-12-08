@@ -61,6 +61,7 @@ import java.util.concurrent.TimeUnit
         "auth.issuer=https://issuer.example.test",
         "auth.api-audience=test-portfolio-api",
         "auth.google.client-id=fixture-client",
+        "auth.google.admin-subject=configured-admin-sub",
         "auth.google.client-secret=fixture-secret",
     ],
 )
@@ -82,6 +83,7 @@ class GoogleLoginFlowTests @Autowired constructor(
         jdbc.update("DELETE FROM auth_user_roles")
         jdbc.update("DELETE FROM auth_users")
         google.emailVerified = true
+        google.subject = "fixture-user"
         google.email = "member@example.test"
     }
 
@@ -151,6 +153,26 @@ class GoogleLoginFlowTests @Autowired constructor(
         assertThat(userToken.statusCode()).isEqualTo(200)
         val userAccess = decoder().decode(json.readTree(userToken.body())["access_token"].asString())
         assertThat(userAccess.getClaimAsStringList("roles")).containsExactly("USER")
+    }
+
+    @Test
+    fun `configured Google subject receives ADMIN while the user client stays restricted`() {
+        google.subject = "configured-admin-sub"
+        val code = login(ADMIN_CLIENT, ADMIN_CALLBACK, "openid")
+        val admin = token(code, ADMIN_CLIENT, ADMIN_SECRET, ADMIN_CALLBACK)
+        assertThat(admin.statusCode()).isEqualTo(200)
+        val jwt = decoder().decode(json.readTree(admin.body())["access_token"].asString())
+        assertThat(jwt.getClaimAsStringList("roles")).containsExactlyInAnyOrder("USER", "ADMIN")
+        val userCode = requireNotNull(query(redirect(get(authorization(USER_CLIENT, USER_CALLBACK, "openid email"))))["code"])
+        val user = token(userCode, USER_CLIENT, USER_SECRET, USER_CALLBACK)
+        assertThat(user.statusCode()).isEqualTo(200)
+        assertThat(decoder().decode(json.readTree(user.body())["access_token"].asString()).getClaimAsStringList("roles"))
+            .containsExactly("USER")
+
+        assertThat(users.registerGoogleUser(google.subject, google.email)).containsExactlyInAnyOrder("ADMIN", "USER")
+        jdbc.update("DELETE FROM auth_user_roles WHERE role_id = (SELECT id FROM auth_roles WHERE name = 'ADMIN')")
+        assertThat(users.registerGoogleUser(google.subject, google.email)).containsExactlyInAnyOrder("ADMIN", "USER")
+        assertThat(users.registerGoogleUser("another-google-sub", google.email)).containsExactly("USER")
     }
 
     @Test
@@ -232,6 +254,7 @@ class GoogleLoginFlowTests @Autowired constructor(
 
     @Test
     fun `an unverified Google email cannot complete service login`() {
+        google.subject = "configured-admin-sub"
         google.emailVerified = false
         try {
             val first = redirect(get(authorization("portfolio-user", USER_CALLBACK, "openid email")))
@@ -376,9 +399,11 @@ class GoogleProviderFixture : AutoCloseable {
     var emailVerified = true
     @Volatile
     var email = "member@example.test"
+    @Volatile
+    var subject = "fixture-user"
     private val profile
         get() = mapOf(
-            "sub" to "fixture-user",
+            "sub" to subject,
             "email" to email,
             "email_verified" to emailVerified,
             "roles" to listOf("ADMIN"),
