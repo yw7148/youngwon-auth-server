@@ -60,7 +60,9 @@ Flyway의 `V1__create_users_and_roles.sql`은 운영과 로컬의 Auth Server DB
 | `auth_roles` | `USER`, `ADMIN` 역할 정의 |
 | `auth_user_roles` | 회원과 역할의 다대다 매핑 |
 
-최초 관리자 계정은 일반 사용자로 Google 로그인한 뒤, DB 운영자가 검증된 계정의 `google_sub`에 `ADMIN` 역할을 부여합니다. 예를 들어 로컬에서는 `auth_server`로 접속해 아래 SQL을 실행합니다.
+고정 관리자 한 명은 선택 환경변수 `AUTH_ADMIN_GOOGLE_SUB`에 검증된 Google `sub` 원문을 지정할 수 있습니다. 해당 계정이 Google 로그인을 마칠 때 DB에 `ADMIN` 역할을 추가하거나 복구합니다. 값을 비워 두면 수동 부여만 사용합니다. 고정 관리자 교체·해제 시 설정을 먼저 변경해 재배포한 뒤 이전 계정의 DB 역할을 회수합니다.
+
+수동으로 권한을 부여하려면 일반 사용자로 Google 로그인한 뒤, DB 운영자가 검증된 계정의 `google_sub`에 `ADMIN` 역할을 부여합니다. 예를 들어 로컬에서는 `auth_server`로 접속해 아래 SQL을 실행합니다.
 
 ```sql
 SELECT id, google_sub, email FROM auth_users ORDER BY id;
@@ -72,7 +74,7 @@ WHERE u.google_sub = :verified_google_sub AND r.name = 'ADMIN';
 COMMIT;
 ```
 
-등록 과정에서는 이메일이나 Google 측 roles 클레임을 관리자 권한의 기준으로 사용하지 않습니다. 최초 관리자와 권한 변경은 운영 DB 관리자 절차에서 처리합니다. 운영 스키마 사용자 자체는 Terraform에서 준비하며, GitOps에서는 `AUTH_DB_URL`, `AUTH_DB_USER`, `AUTH_DB_PASSWORD`를 OCI Vault로 주입합니다.
+등록 과정에서는 이메일이나 Google 측 roles 클레임을 관리자 권한의 기준으로 사용하지 않습니다. 운영에서는 고정 관리자 식별자를 Vault에서 주입하고, 수동 권한 변경은 DB 관리자 절차에서 처리합니다. 운영 스키마 사용자 자체는 Terraform에서 준비하며, GitOps에서는 `AUTH_DB_URL`, `AUTH_DB_USER`, `AUTH_DB_PASSWORD`를 OCI Vault로 주입합니다.
 
 ## PKCE 로그인 재현
 

@@ -28,6 +28,8 @@ class AuthProperties(environment: Environment) {
         redirectUri = environment.requireNonBlank("auth.user-client.redirect-uri"),
     )
 
+    val adminGoogleSubject = environment.getProperty("auth.google.admin-subject", "").trim()
+
     val google: Google = run {
         val id = environment.getRequiredProperty("auth.google.client-id")
         val secret = environment.getRequiredProperty("auth.google.client-secret")

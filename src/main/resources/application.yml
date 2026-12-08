@@ -21,6 +21,7 @@ auth:
     secret: ${AUTH_USER_CLIENT_SECRET}
     redirect-uri: ${AUTH_USER_CLIENT_REDIRECT_URI}
   google:
+    admin-subject: ${AUTH_ADMIN_GOOGLE_SUB:}
     client-id: ${GOOGLE_CLIENT_ID}
     client-secret: ${GOOGLE_CLIENT_SECRET}
   signing-key:
