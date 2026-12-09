@@ -2,6 +2,7 @@ package me.youngwon.auth
 
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
+import org.mockito.Mockito.mock
 import org.springframework.boot.test.context.ConfigDataApplicationContextInitializer
 import org.springframework.boot.test.context.assertj.AssertableApplicationContext
 import org.springframework.boot.test.context.runner.ApplicationContextRunner
@@ -42,6 +43,53 @@ class AuthPropertiesTests {
         }
     }
 
+    @Test
+    fun `Devhub is disabled by default outside local profile`() {
+        withValues(requiredValues) {
+            assertThat(it).hasNotFailed()
+            val properties = it.getBean(AuthProperties::class.java)
+            assertThat(properties.devhub).isNull()
+            val security = SecurityConfig(properties, mock(AuthUserRepository::class.java))
+            val clients = security.registeredClients(security.passwordEncoder())
+            assertThat(clients.findByClientId("devhub-web")).isNull()
+            assertThat(clients.findByClientId("test-client")).isNotNull()
+            assertThat(clients.findByClientId("test-user-client")).isNotNull()
+        }
+    }
+
+    @Test
+    fun `enabled Devhub requires a client ID callback and exact origin`() {
+        listOf("AUTH_DEVHUB_CLIENT_ID", "AUTH_DEVHUB_CLIENT_REDIRECT_URI", "AUTH_DEVHUB_ORIGIN").forEach { missing ->
+            withValues(requiredValues + (devhubValues - missing)) {
+                assertThat(it).hasFailed()
+                assertThat(it.startupFailure).hasStackTraceContaining("Could not resolve placeholder '$missing'")
+            }
+        }
+        withValues(requiredValues + devhubValues) {
+            assertThat(it).hasNotFailed()
+            val devhub = requireNotNull(it.getBean(AuthProperties::class.java).devhub)
+            assertThat(devhub.id).isEqualTo("devhub-web")
+            assertThat(devhub.apiAudience).isEqualTo("devhub-api")
+            assertThat(devhub.origin).isEqualTo("https://devhub.youngwon.me")
+        }
+    }
+
+    @Test
+    fun `Devhub configuration rejects an invalid origin callback or duplicate client and audience`() {
+        val invalid = listOf(
+            "AUTH_DEVHUB_ORIGIN" to "https://devhub.youngwon.me/",
+            "AUTH_DEVHUB_ORIGIN" to "http://localhost:5173",
+            "AUTH_DEVHUB_CLIENT_REDIRECT_URI" to "https://unregistered.example.test/auth/callback",
+            "AUTH_DEVHUB_CLIENT_ID" to "test-user-client",
+            "AUTH_DEVHUB_API_AUDIENCE" to "test-api",
+        )
+        invalid.forEach { setting ->
+            withValues(requiredValues + devhubValues + setting) {
+                assertThat(it).hasFailed()
+            }
+        }
+    }
+
     private fun withValues(
         values: Map<String, String>,
         assertions: (AssertableApplicationContext) -> Unit,
@@ -68,5 +116,12 @@ class AuthPropertiesTests {
         "AUTH_SIGNING_KEY_LOCATION" to "file:/test/auth.p12",
         "AUTH_SIGNING_KEY_PASSWORD" to "test-keystore-password",
         "AUTH_SIGNING_KEY_ALIAS" to "test-key",
+    )
+
+    private val devhubValues = mapOf(
+        "AUTH_DEVHUB_ENABLED" to "true",
+        "AUTH_DEVHUB_CLIENT_ID" to "devhub-web",
+        "AUTH_DEVHUB_CLIENT_REDIRECT_URI" to "https://devhub.youngwon.me/auth/callback",
+        "AUTH_DEVHUB_ORIGIN" to "https://devhub.youngwon.me",
     )
 }

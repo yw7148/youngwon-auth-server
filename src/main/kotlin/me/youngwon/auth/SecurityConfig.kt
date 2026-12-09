@@ -15,7 +15,6 @@ import org.springframework.core.env.Environment
 import org.springframework.core.io.ResourceLoader
 import org.springframework.http.MediaType
 import org.springframework.security.authentication.AnonymousAuthenticationToken
-import org.springframework.security.config.Customizer.withDefaults
 import org.springframework.security.config.annotation.web.builders.HttpSecurity
 import org.springframework.security.config.annotation.web.configuration.OAuth2AuthorizationServerConfiguration
 import org.springframework.security.core.Authentication
@@ -49,6 +48,8 @@ import org.springframework.security.oauth2.server.authorization.token.OAuth2Toke
 import org.springframework.security.web.SecurityFilterChain
 import org.springframework.security.web.authentication.LoginUrlAuthenticationEntryPoint
 import org.springframework.security.web.util.matcher.MediaTypeRequestMatcher
+import org.springframework.web.cors.CorsConfiguration
+import org.springframework.web.cors.UrlBasedCorsConfigurationSource
 import java.security.KeyStore
 import java.time.Duration
 
@@ -62,7 +63,26 @@ class SecurityConfig(
     fun authorizationServerChain(http: HttpSecurity): SecurityFilterChain {
         http.oauth2AuthorizationServer { authorizationServer ->
             http.securityMatcher(authorizationServer.endpointsMatcher)
-            authorizationServer.oidc(withDefaults())
+            authorizationServer.oidc { oidc ->
+                if (properties.devhub != null) {
+                    oidc.providerConfigurationEndpoint { endpoint ->
+                        endpoint.providerConfigurationCustomizer { metadata ->
+                            metadata.tokenEndpointAuthenticationMethods { methods ->
+                                if (ClientAuthenticationMethod.NONE.value !in methods) methods.add(ClientAuthenticationMethod.NONE.value)
+                            }
+                        }
+                    }
+                }
+            }
+            if (properties.devhub != null) {
+                authorizationServer.authorizationServerMetadataEndpoint { endpoint ->
+                    endpoint.authorizationServerMetadataCustomizer { metadata ->
+                        metadata.tokenEndpointAuthenticationMethods { methods ->
+                            if (ClientAuthenticationMethod.NONE.value !in methods) methods.add(ClientAuthenticationMethod.NONE.value)
+                        }
+                    }
+                }
+            }
             authorizationServer.authorizationEndpoint { endpoint ->
                 endpoint.authenticationProviders { providers ->
                     providers.filterIsInstance<OAuth2AuthorizationCodeRequestAuthenticationProvider>().forEach {
@@ -74,6 +94,7 @@ class SecurityConfig(
             }
         }
         http.authorizeHttpRequests { it.anyRequest().authenticated() }
+        configureDevhubCors(http)
         http.exceptionHandling {
             it.defaultAuthenticationEntryPointFor(
                 LoginUrlAuthenticationEntryPoint("/oauth2/authorization/google"),
@@ -91,6 +112,7 @@ class SecurityConfig(
         googleUserService: OAuth2UserService<OidcUserRequest, OidcUser>,
     ): SecurityFilterChain {
         http.authorizeHttpRequests { it.anyRequest().authenticated() }
+        configureDevhubCors(http)
         http.oauth2Login { login ->
             login.clientRegistrationRepository(googleRegistrations)
             login.userInfoEndpoint { it.oidcUserService(googleUserService) }
@@ -102,11 +124,43 @@ class SecurityConfig(
     fun passwordEncoder(): PasswordEncoder = PasswordEncoderFactories.createDelegatingPasswordEncoder()
 
     @Bean
-    fun registeredClients(encoder: PasswordEncoder): InMemoryRegisteredClientRepository =
-        InMemoryRegisteredClientRepository(
+    fun registeredClients(encoder: PasswordEncoder): InMemoryRegisteredClientRepository {
+        val clients = mutableListOf(
             registeredClient(properties.client, encoder, OidcScopes.OPENID),
             registeredClient(properties.userClient, encoder, OidcScopes.OPENID, OidcScopes.EMAIL),
         )
+        properties.devhub?.let { clients.add(registeredPublicClient(it)) }
+        return InMemoryRegisteredClientRepository(clients)
+    }
+
+    private fun registeredPublicClient(client: AuthProperties.DevhubClient): RegisteredClient =
+        RegisteredClient.withId(client.id)
+            .clientId(client.id)
+            .clientAuthenticationMethod(ClientAuthenticationMethod.NONE)
+            .authorizationGrantType(AuthorizationGrantType.AUTHORIZATION_CODE)
+            .redirectUri(client.redirectUri)
+            .scope(OidcScopes.OPENID)
+            .clientSettings(ClientSettings.builder().requireProofKey(true).build())
+            .tokenSettings(TokenSettings.builder().accessTokenTimeToLive(Duration.ofMinutes(5)).build())
+            .build()
+
+    private fun configureDevhubCors(http: HttpSecurity) {
+        val devhub = properties.devhub ?: return
+        val source = UrlBasedCorsConfigurationSource()
+        val read = CorsConfiguration().apply {
+            allowedOrigins = listOf(devhub.origin)
+            allowedMethods = listOf("GET")
+            allowedHeaders = listOf("Accept")
+            allowCredentials = false
+        }
+        source.registerCorsConfiguration("/.well-known/openid-configuration", read)
+        source.registerCorsConfiguration("/oauth2/jwks", read)
+        source.registerCorsConfiguration("/oauth2/token", CorsConfiguration(read).apply {
+            allowedMethods = listOf("POST")
+            allowedHeaders = listOf("Accept", "Content-Type")
+        })
+        http.cors { it.configurationSource(source) }
+    }
 
     private fun registeredClient(client: AuthProperties.Client, encoder: PasswordEncoder, vararg scopes: String): RegisteredClient =
         RegisteredClient.withId(client.id)
@@ -146,7 +200,9 @@ class SecurityConfig(
     fun tokenClaims(): OAuth2TokenCustomizer<JwtEncodingContext> = OAuth2TokenCustomizer { context ->
         val principal = context.getPrincipal<Authentication>()
         if (context.tokenType == OAuth2TokenType.ACCESS_TOKEN) {
-            context.claims.audience(listOf(properties.apiAudience))
+            val devhub = properties.devhub
+            val audience = if (context.registeredClient.clientId == devhub?.id) devhub.apiAudience else properties.apiAudience
+            context.claims.audience(listOf(audience))
             val role = requiredRole(context.registeredClient.clientId)
             val roles = currentRoles(principal)
             if (role !in roles) {
