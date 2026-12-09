@@ -2,6 +2,7 @@ package me.youngwon.auth
 
 import org.springframework.core.env.Environment
 import org.springframework.stereotype.Component
+import java.net.URI
 
 @Component
 class AuthProperties(environment: Environment) {
@@ -28,6 +29,17 @@ class AuthProperties(environment: Environment) {
         redirectUri = environment.requireNonBlank("auth.user-client.redirect-uri"),
     )
 
+    val devhub: DevhubClient? = if (environment.getRequiredProperty("auth.devhub.enabled", Boolean::class.javaObjectType)) {
+        DevhubClient(
+            id = environment.requireNonBlank("auth.devhub.client-id"),
+            redirectUri = environment.requireNonBlank("auth.devhub.redirect-uri"),
+            apiAudience = environment.requireNonBlank("auth.devhub.api-audience"),
+            origin = environment.requireNonBlank("auth.devhub.origin"),
+        ).also { validateDevhub(it, environment.matchesProfiles("local")) }
+    } else {
+        null
+    }
+
     val adminGoogleSubject = environment.getProperty("auth.google.admin-subject", "").trim()
 
     val google: Google = run {
@@ -39,6 +51,10 @@ class AuthProperties(environment: Environment) {
 
     init {
         require(client.id != userClient.id) { "Administrator and user client IDs must differ." }
+        devhub?.let {
+            require(it.id != client.id && it.id != userClient.id) { "Devhub client ID must differ from Portfolio client IDs." }
+            require(it.apiAudience != apiAudience) { "Devhub API audience must differ from the Portfolio API audience." }
+        }
     }
 
     val signingKey = SigningKey(
@@ -49,10 +65,28 @@ class AuthProperties(environment: Environment) {
 
     class Client(val id: String, val secret: String, val redirectUri: String)
 
+    class DevhubClient(val id: String, val redirectUri: String, val apiAudience: String, val origin: String)
+
     class Google(val clientId: String, val clientSecret: String)
 
     class SigningKey(val location: String, val password: String, val alias: String)
 
     private fun Environment.requireNonBlank(name: String): String =
         getRequiredProperty(name).also { require(it.isNotBlank()) { "$name must not be blank." } }
+
+    private fun validateDevhub(client: DevhubClient, local: Boolean) {
+        val origin = URI.create(client.origin)
+        val localHttp = local && origin.scheme == "http" && origin.host in setOf("localhost", "127.0.0.1", "[::1]")
+        require(
+            (origin.scheme == "https" || localHttp) && origin.host != null &&
+                origin.rawUserInfo == null && origin.rawPath.isNullOrEmpty() &&
+                origin.rawQuery == null && origin.rawFragment == null,
+        ) { "AUTH_DEVHUB_ORIGIN must be an exact HTTPS origin (local HTTP loopback is allowed)." }
+
+        val redirect = URI.create(client.redirectUri)
+        require(
+            redirect.scheme == origin.scheme && redirect.rawAuthority == origin.rawAuthority &&
+                !redirect.rawPath.isNullOrBlank() && redirect.rawQuery == null && redirect.rawFragment == null,
+        ) { "AUTH_DEVHUB_CLIENT_REDIRECT_URI must be a callback URL on AUTH_DEVHUB_ORIGIN." }
+    }
 }

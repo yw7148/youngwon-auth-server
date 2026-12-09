@@ -19,6 +19,11 @@ auth:
     id: ${AUTH_USER_CLIENT_ID:portfolio-user}
     secret: ${AUTH_USER_CLIENT_SECRET:local-user-client-secret}
     redirect-uri: ${AUTH_USER_CLIENT_REDIRECT_URI:http://127.0.0.1:3000/account/auth/callback}
+  devhub:
+    enabled: ${AUTH_DEVHUB_ENABLED:true}
+    client-id: ${AUTH_DEVHUB_CLIENT_ID:devhub-web}
+    redirect-uri: ${AUTH_DEVHUB_CLIENT_REDIRECT_URI:http://localhost:5173/auth/callback}
+    origin: ${AUTH_DEVHUB_ORIGIN:http://localhost:5173}
   google:
     client-id: ${GOOGLE_CLIENT_ID:}
     client-secret: ${GOOGLE_CLIENT_SECRET:}

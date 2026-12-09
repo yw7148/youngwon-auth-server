@@ -20,6 +20,12 @@ auth:
     id: ${AUTH_USER_CLIENT_ID}
     secret: ${AUTH_USER_CLIENT_SECRET}
     redirect-uri: ${AUTH_USER_CLIENT_REDIRECT_URI}
+  devhub:
+    enabled: ${AUTH_DEVHUB_ENABLED:false}
+    client-id: ${AUTH_DEVHUB_CLIENT_ID}
+    redirect-uri: ${AUTH_DEVHUB_CLIENT_REDIRECT_URI}
+    api-audience: ${AUTH_DEVHUB_API_AUDIENCE:devhub-api}
+    origin: ${AUTH_DEVHUB_ORIGIN}
   google:
     admin-subject: ${AUTH_ADMIN_GOOGLE_SUB:}
     client-id: ${GOOGLE_CLIENT_ID}

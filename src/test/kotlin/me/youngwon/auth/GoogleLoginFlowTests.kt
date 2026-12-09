@@ -153,6 +153,82 @@ class GoogleLoginFlowTests @Autowired constructor(
         assertThat(userToken.statusCode()).isEqualTo(200)
         val userAccess = decoder().decode(json.readTree(userToken.body())["access_token"].asString())
         assertThat(userAccess.getClaimAsStringList("roles")).containsExactly("USER")
+        assertThat(userAccess.audience).containsExactly("test-portfolio-api")
+
+        val devhubCode = requireNotNull(query(redirect(get(authorization(DEVHUB_CLIENT, DEVHUB_CALLBACK, "openid"))))["code"])
+        val devhubToken = token(devhubCode, DEVHUB_CLIENT, null, DEVHUB_CALLBACK)
+        assertThat(devhubToken.statusCode()).isEqualTo(200)
+        val devhubAccess = decoder().decode(json.readTree(devhubToken.body())["access_token"].asString())
+        assertThat(devhubAccess.audience).containsExactly("devhub-api")
+        assertThat(devhubAccess.getClaimAsStringList("roles")).containsExactly("USER")
+    }
+
+    @Test
+    fun `Devhub public client exchanges a PKCE code without a secret and obtains its own audience`() {
+        val code = login(DEVHUB_CLIENT, DEVHUB_CALLBACK, "openid")
+        val response = token(code, DEVHUB_CLIENT, null, DEVHUB_CALLBACK, requestOrigin = DEVHUB_ORIGIN)
+        assertThat(response.statusCode()).isEqualTo(200)
+        assertThat(response.headers().firstValue("Access-Control-Allow-Origin")).hasValue(DEVHUB_ORIGIN)
+        assertThat(response.headers().firstValue("Access-Control-Allow-Credentials")).isEmpty()
+        val tokens = json.readTree(response.body())
+        val access = decoder().decode(tokens["access_token"].asString())
+        val identity = decoder().decode(tokens["id_token"].asString())
+        assertThat(access.audience).containsExactly("devhub-api")
+        assertThat(access.subject).isEqualTo("google:fixture-user")
+        assertThat(access.getClaimAsStringList("roles")).containsExactly("USER")
+        assertThat(Duration.between(access.issuedAt, access.expiresAt)).isEqualTo(Duration.ofMinutes(5))
+        assertThat(identity.audience).containsExactly(DEVHUB_CLIENT)
+        assertThat(identity.subject).isEqualTo(access.subject)
+        assertThat(identity.claims).doesNotContainKeys("email", "roles")
+        assertThat(tokens.has("refresh_token")).isFalse()
+    }
+
+    @Test
+    fun `Devhub public client requires S256 PKCE and registered scope`() {
+        val uri = authorization(DEVHUB_CLIENT, DEVHUB_CALLBACK, "openid")
+        val noChallenge = URI.create("$origin/oauth2/authorize?${form(query(uri) - "code_challenge" - "code_challenge_method")}")
+        assertThat(query(redirect(get(noChallenge)))["error"]).isEqualTo("invalid_request")
+        val plainChallenge = URI.create("$origin/oauth2/authorize?${form(query(uri) + ("code_challenge_method" to "plain"))}")
+        assertThat(query(redirect(get(plainChallenge)))["error"]).isEqualTo("invalid_request")
+        assertThat(query(redirect(get(authorization(DEVHUB_CLIENT, DEVHUB_CALLBACK, "openid email"))))["error"])
+            .isEqualTo("invalid_scope")
+        val code = login(DEVHUB_CLIENT, DEVHUB_CALLBACK, "openid")
+        val wrongCallback = authorization(DEVHUB_CLIENT, "$DEVHUB_ORIGIN/other-callback", "openid")
+        val rejected = get(wrongCallback)
+        assertThat(rejected.statusCode()).isEqualTo(400)
+        assertThat(rejected.headers().firstValue("Location")).isEmpty()
+        val response = token(code, DEVHUB_CLIENT, null, DEVHUB_CALLBACK, "b".repeat(64))
+        assertThat(response.statusCode()).isGreaterThanOrEqualTo(400)
+        assertThat(json.readTree(response.body()).has("access_token")).isFalse()
+    }
+
+    @Test
+    fun `Devhub CORS is limited to the exact origin discovery JWKS and token endpoint`() {
+        val discovery = get(URI.create("$origin/.well-known/openid-configuration"), DEVHUB_ORIGIN)
+        assertThat(discovery.statusCode()).isEqualTo(200)
+        assertThat(discovery.headers().firstValue("Access-Control-Allow-Origin")).hasValue(DEVHUB_ORIGIN)
+        assertThat(json.readTree(discovery.body())["token_endpoint_auth_methods_supported"].map { it.asString() })
+            .contains("none", "client_secret_basic")
+        val oauthMetadata = get(URI.create("$origin/.well-known/oauth-authorization-server"))
+        assertThat(oauthMetadata.statusCode()).isEqualTo(200)
+        assertThat(json.readTree(oauthMetadata.body())["token_endpoint_auth_methods_supported"].map { it.asString() })
+            .contains("none", "client_secret_basic")
+        val jwks = get(URI.create("$origin/oauth2/jwks"), DEVHUB_ORIGIN)
+        assertThat(jwks.statusCode()).isEqualTo(200)
+        assertThat(jwks.headers().firstValue("Access-Control-Allow-Origin")).hasValue(DEVHUB_ORIGIN)
+        val preflight = preflight("/oauth2/token", DEVHUB_ORIGIN, "POST")
+        assertThat(preflight.statusCode()).isBetween(200, 299)
+        assertThat(preflight.headers().firstValue("Access-Control-Allow-Origin")).hasValue(DEVHUB_ORIGIN)
+        assertThat(preflight.headers().firstValue("Access-Control-Allow-Credentials")).isEmpty()
+        for ((label, denied) in listOf(
+            "different origin" to preflight("/oauth2/token", "http://localhost:5174", "POST"),
+            "unsupported method" to preflight("/oauth2/token", DEVHUB_ORIGIN, "GET"),
+        )) {
+            assertThat(denied.statusCode()).describedAs(label).isEqualTo(403)
+            assertThat(denied.headers().firstValue("Access-Control-Allow-Origin")).isEmpty()
+        }
+        val unrelated = preflight("/oauth2/authorize", DEVHUB_ORIGIN, "GET")
+        assertThat(unrelated.headers().firstValue("Access-Control-Allow-Origin")).isEmpty()
     }
 
     @Test
@@ -310,26 +386,44 @@ class GoogleLoginFlowTests @Autowired constructor(
         return URI.create("$origin/oauth2/authorize?${form(fields)}")
     }
 
-    private fun token(code: String, client: String, secret: String, callback: String, verifier: String = VERIFIER): HttpResponse<String> {
-        val credentials = Base64.getEncoder().encodeToString("$client:$secret".toByteArray(UTF_8))
-        val body = form(mapOf(
+    private fun token(
+        code: String, client: String, secret: String?, callback: String,
+        verifier: String = VERIFIER, requestOrigin: String? = null,
+    ): HttpResponse<String> {
+        val fields = mutableMapOf(
             "grant_type" to "authorization_code",
             "code" to code,
             "redirect_uri" to callback,
             "code_verifier" to verifier,
-        ))
+        )
         val request = HttpRequest.newBuilder(URI.create("$origin/oauth2/token"))
-            .header("Authorization", "Basic $credentials")
             .header("Content-Type", "application/x-www-form-urlencoded")
-            .POST(HttpRequest.BodyPublishers.ofString(body))
-            .build()
-        return http.send(request, HttpResponse.BodyHandlers.ofString())
+        if (secret == null) {
+            fields["client_id"] = client
+        } else {
+            val credentials = Base64.getEncoder().encodeToString("$client:$secret".toByteArray(UTF_8))
+            request.header("Authorization", "Basic $credentials")
+        }
+        requestOrigin?.let { request.header("Origin", it) }
+        return http.send(request.POST(HttpRequest.BodyPublishers.ofString(form(fields))).build(), HttpResponse.BodyHandlers.ofString())
     }
 
-    private fun get(uri: URI): HttpResponse<String> = http.send(
-        HttpRequest.newBuilder(uri).header("Accept", "text/html").GET().build(),
-        HttpResponse.BodyHandlers.ofString(),
-    )
+    private fun get(uri: URI, requestOrigin: String? = null): HttpResponse<String> {
+        val request = HttpRequest.newBuilder(uri).header("Accept", "text/html")
+        requestOrigin?.let { request.header("Origin", it) }
+        return http.send(request.GET().build(), HttpResponse.BodyHandlers.ofString())
+    }
+
+    private fun preflight(path: String, requestOrigin: String, method: String): HttpResponse<String> =
+        http.send(
+            HttpRequest.newBuilder(URI.create("$origin$path"))
+                .header("Origin", requestOrigin)
+                .header("Access-Control-Request-Method", method)
+                .header("Access-Control-Request-Headers", "Content-Type")
+                .method("OPTIONS", HttpRequest.BodyPublishers.noBody())
+                .build(),
+            HttpResponse.BodyHandlers.ofString(),
+        )
 
     private fun redirect(response: HttpResponse<String>): URI {
         assertThat(response.statusCode()).isEqualTo(302)
@@ -384,6 +478,9 @@ class GoogleLoginFlowTests @Autowired constructor(
         private const val ADMIN_SECRET = "local-client-secret"
         private const val USER_CALLBACK = "http://127.0.0.1:3000/account/auth/callback"
         private const val ADMIN_CALLBACK = "http://127.0.0.1:9001/callback"
+        private const val DEVHUB_CLIENT = "devhub-web"
+        private const val DEVHUB_ORIGIN = "http://localhost:5173"
+        private const val DEVHUB_CALLBACK = "http://localhost:5173/auth/callback"
         private const val VERIFIER = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
     }
 }

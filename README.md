@@ -26,6 +26,10 @@ SPRING_PROFILES_ACTIVE=local ./gradlew bootRun
 | 일반 사용자 클라이언트 | `portfolio-user` / `local-user-client-secret` |
 | 일반 사용자 Redirect URI | `http://127.0.0.1:3000/account/auth/callback` |
 | 일반 사용자 scope | `openid email` |
+| Devhub SPA 클라이언트 | `devhub-web` (public client, 인증 방식 `none`) |
+| Devhub SPA Redirect URI | `http://localhost:5173/auth/callback` |
+| Devhub SPA Origin | `http://localhost:5173` |
+| Devhub SPA scope / audience | `openid` / `devhub-api` |
 
 ## Gateway 토큰 계약
 
@@ -39,6 +43,31 @@ Gateway는 OIDC discovery가 알려주는 JWKS로 Bearer 액세스 토큰의 RS2
 | `roles` | `["USER"]`, `["ADMIN"]` 또는 `["ADMIN", "USER"]` | 관리자 경로는 이 배열에 `ADMIN`이 있는 경우에만 허용합니다. |
 
 ID 토큰의 `aud`는 클라이언트 ID입니다. API 요청에는 `access_token`을 사용합니다.
+
+### Devhub SPA
+
+Devhub는 동일한 issuer에서 Authorization Code + PKCE(S256)로 로그인합니다.
+브라우저에서 `client_id`와 `code_verifier`를 포함하여 토큰을 교환하고
+클라이언트 시크릿은 설정하지 않습니다. Access token의 audience는
+`AUTH_DEVHUB_API_AUDIENCE`이며 scope는 `openid`, role은 `USER`입니다.
+DB 관리자도 이 클라이언트를 사용하면 `USER` 권한만 포함한 토큰을 받습니다.
+기존 Portfolio 토큰의 audience, 역할 및 5분 만료 계약은 유지됩니다.
+
+Devhub CORS는 등록한 단일 Origin에서 OIDC discovery와 JWKS의 GET,
+토큰 엔드포인트의 POST에만 허용합니다. 브라우저 credential 전송은 필요하지
+않습니다. 로컬 기본 Origin은 `http://localhost:5173`입니다.
+
+운영에서는 의존 서비스와 콜백 URL을 준비한 뒤 아래 변수를 설정합니다.
+미등록 상태에서는 `AUTH_DEVHUB_ENABLED`의 기본값이 `false`이므로 기존 인증
+서버를 그대로 실행할 수 있습니다.
+
+| 환경 변수 | 운영 값 |
+| --- | --- |
+| `AUTH_DEVHUB_ENABLED` | `true` (기본 `false`, local 기본 `true`) |
+| `AUTH_DEVHUB_CLIENT_ID` | `devhub-web` |
+| `AUTH_DEVHUB_CLIENT_REDIRECT_URI` | `https://devhub.youngwon.me/auth/callback` |
+| `AUTH_DEVHUB_ORIGIN` | `https://devhub.youngwon.me` |
+| `AUTH_DEVHUB_API_AUDIENCE` | `devhub-api` (기본값 동일) |
 
 ## Google 로그인
 
