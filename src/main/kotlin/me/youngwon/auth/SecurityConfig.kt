@@ -178,8 +178,7 @@ class SecurityConfig(
         val request = context.getAuthentication<OAuth2AuthorizationCodeRequestAuthenticationToken>()
         val principal = request.principal as? Authentication ?: return
         if (!principal.isAuthenticated || principal is AnonymousAuthenticationToken) return
-        val role = requiredRole(context.registeredClient.clientId)
-        if (role !in currentRoles(principal)) {
+        if (!allowsClient(context.registeredClient.clientId, currentRoles(principal))) {
             throw OAuth2AuthorizationCodeRequestAuthenticationException(
                 OAuth2Error("access_denied"),
                 request,
@@ -187,7 +186,11 @@ class SecurityConfig(
         }
     }
 
-    private fun requiredRole(clientId: String): String = if (clientId == properties.client.id) ADMIN_ROLE else USER_ROLE
+    private fun allowsClient(clientId: String, roles: Set<String>): Boolean = when (clientId) {
+        properties.client.id -> ADMIN_ROLE in roles
+        properties.devhub?.id -> USER_ROLE in roles || ADMIN_ROLE in roles
+        else -> USER_ROLE in roles
+    }
 
     private fun currentRoles(principal: Authentication): Set<String> =
         (principal.principal as? GoogleUser)?.let { users.rolesFor(it.subject) }.orEmpty()
@@ -203,12 +206,12 @@ class SecurityConfig(
             val devhub = properties.devhub
             val audience = if (context.registeredClient.clientId == devhub?.id) devhub.apiAudience else properties.apiAudience
             context.claims.audience(listOf(audience))
-            val role = requiredRole(context.registeredClient.clientId)
+            val clientId = context.registeredClient.clientId
             val roles = currentRoles(principal)
-            if (role !in roles) {
+            if (!allowsClient(clientId, roles)) {
                 throw OAuth2AuthenticationException(OAuth2Error("invalid_grant"))
             }
-            context.claims.claim("roles", if (role == ADMIN_ROLE) roles.sorted() else listOf(USER_ROLE))
+            context.claims.claim("roles", if (clientId == properties.client.id || clientId == devhub?.id) roles.sorted() else listOf(USER_ROLE))
         } else if (context.tokenType.value == OidcParameterNames.ID_TOKEN && OidcScopes.EMAIL in context.authorizedScopes) {
             val user = principal.principal as? GoogleUser ?: return@OAuth2TokenCustomizer
             context.claims.claim("email", user.email)
