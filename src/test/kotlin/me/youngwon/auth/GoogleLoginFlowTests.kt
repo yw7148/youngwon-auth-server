@@ -132,7 +132,7 @@ class GoogleLoginFlowTests @Autowired constructor(
     }
 
     @Test
-    fun `a database admin can use both clients with client-specific token privileges`() {
+    fun `a database admin can use all three clients with client-specific token privileges`() {
         login(USER_CLIENT, USER_CALLBACK, "openid email")
         grantAdmin()
 
@@ -160,7 +160,25 @@ class GoogleLoginFlowTests @Autowired constructor(
         assertThat(devhubToken.statusCode()).isEqualTo(200)
         val devhubAccess = decoder().decode(json.readTree(devhubToken.body())["access_token"].asString())
         assertThat(devhubAccess.audience).containsExactly("devhub-api")
-        assertThat(devhubAccess.getClaimAsStringList("roles")).containsExactly("USER")
+        assertThat(devhubAccess.getClaimAsStringList("roles")).containsExactlyInAnyOrder("USER", "ADMIN")
+    }
+
+    @Test
+    fun `Devhub tokens reflect independent admin roles and their removal at exchange time`() {
+        login(USER_CLIENT, USER_CALLBACK, "openid email")
+        grantAdmin()
+        jdbc.update("DELETE FROM auth_user_roles WHERE role_id = (SELECT id FROM auth_roles WHERE name = 'USER')")
+        val adminCode = requireNotNull(query(redirect(get(authorization(DEVHUB_CLIENT, DEVHUB_CALLBACK, "openid"))))["code"])
+        val adminToken = token(adminCode, DEVHUB_CLIENT, null, DEVHUB_CALLBACK)
+        assertThat(adminToken.statusCode()).isEqualTo(200)
+        assertThat(decoder().decode(json.readTree(adminToken.body())["access_token"].asString())
+            .getClaimAsStringList("roles")).containsExactly("ADMIN")
+
+        val pendingCode = requireNotNull(query(redirect(get(authorization(DEVHUB_CLIENT, DEVHUB_CALLBACK, "openid"))))["code"])
+        jdbc.update("DELETE FROM auth_user_roles WHERE role_id = (SELECT id FROM auth_roles WHERE name = 'ADMIN')")
+        val denied = token(pendingCode, DEVHUB_CLIENT, null, DEVHUB_CALLBACK)
+        assertThat(denied.statusCode()).isEqualTo(400)
+        assertThat(json.readTree(denied.body())["error"].asString()).isEqualTo("invalid_grant")
     }
 
     @Test

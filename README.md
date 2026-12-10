@@ -49,8 +49,10 @@ ID 토큰의 `aud`는 클라이언트 ID입니다. API 요청에는 `access_toke
 Devhub는 동일한 issuer에서 Authorization Code + PKCE(S256)로 로그인합니다.
 브라우저에서 `client_id`와 `code_verifier`를 포함하여 토큰을 교환하고
 클라이언트 시크릿은 설정하지 않습니다. Access token의 audience는
-`AUTH_DEVHUB_API_AUDIENCE`이며 scope는 `openid`, role은 `USER`입니다.
-DB 관리자도 이 클라이언트를 사용하면 `USER` 권한만 포함한 토큰을 받습니다.
+`AUTH_DEVHUB_API_AUDIENCE`이며 scope는 `openid`입니다.
+현재 DB 역할을 access token의 `roles` 배열에 포함합니다. 일반 사용자는
+`USER`만, DB 관리자는 `ADMIN`도 받습니다. Devhub Gateway가 관리자
+API에서 `ADMIN`을 요구하며, ID 토큰에는 역할을 포함하지 않습니다.
 기존 Portfolio 토큰의 audience, 역할 및 5분 만료 계약은 유지됩니다.
 
 Devhub CORS는 등록한 단일 Origin에서 OIDC discovery와 JWKS의 GET,
