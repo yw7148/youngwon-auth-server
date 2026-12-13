@@ -7,6 +7,7 @@ import org.springframework.boot.test.context.ConfigDataApplicationContextInitial
 import org.springframework.boot.test.context.assertj.AssertableApplicationContext
 import org.springframework.boot.test.context.runner.ApplicationContextRunner
 import org.springframework.core.env.StandardEnvironment
+import org.springframework.security.oauth2.client.registration.ClientRegistrationRepository
 
 class AuthPropertiesTests {
     private val context = ApplicationContextRunner()
@@ -49,7 +50,9 @@ class AuthPropertiesTests {
             assertThat(it).hasNotFailed()
             val properties = it.getBean(AuthProperties::class.java)
             assertThat(properties.devhub).isNull()
-            val security = SecurityConfig(properties, mock(AuthUserRepository::class.java))
+            val security = SecurityConfig(
+                properties, mock(AuthUserRepository::class.java), mock(ClientRegistrationRepository::class.java),
+            )
             val clients = security.registeredClients(security.passwordEncoder())
             assertThat(clients.findByClientId("devhub-web")).isNull()
             assertThat(clients.findByClientId("test-client")).isNotNull()
