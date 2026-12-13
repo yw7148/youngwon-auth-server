@@ -55,20 +55,9 @@ Devhub는 동일한 issuer에서 Authorization Code + PKCE(S256)로 로그인합
 API에서 `ADMIN`을 요구하며, ID 토큰에는 역할을 포함하지 않습니다.
 기존 Portfolio 토큰의 audience, 역할 및 5분 만료 계약은 유지됩니다.
 
-사용자가 Devhub에서 계정 전환을 선택하면 인가 요청에 `prompt=select_account`를
-보냅니다. 인증 서버는 Google 계정 선택을 요청하고, 로그인 성공 후 선택한 Google
-계정의 세션으로 원래 인가 요청을 완료합니다. 계정 선택을 취소하면 Devhub 콜백에
-`error=access_denied`와 원래 `state`를 반환하며 기존 인증 세션을 계속 사용할 수
-있습니다.
-
-Devhub의 `prompt=none` 인가 요청은 기존 세션에서 처리합니다. 기존 Devhub
-ID 토큰을 `id_token_hint`로 함께 보내면 해당 토큰의 사용자와 현재 세션이
-일치해야 합니다. 세션이 없거나 사용자가 다르면 Google로 이동하지 않고
-등록된 콜백에 `error=login_required`와 원래 `state`를 반환합니다.
-
-Devhub CORS는 등록한 단일 Origin에서 OIDC discovery와 JWKS의 GET,
-토큰 엔드포인트의 POST에만 허용합니다. 브라우저 credential 전송은 필요하지
-않습니다. 로컬 기본 Origin은 `http://localhost:5173`입니다.
+Devhub의 등록 Origin은 브라우저 credential 없이 OIDC discovery와 JWKS의 GET,
+토큰 엔드포인트의 POST를 호출할 수 있습니다. 로컬 기본 Origin은
+`http://localhost:5173`입니다. 공통 로그아웃에는 아래의 credential 전송 계약을 사용합니다.
 
 운영에서는 의존 서비스와 콜백 URL을 준비한 뒤 아래 변수를 설정합니다.
 미등록 상태에서는 `AUTH_DEVHUB_ENABLED`의 기본값이 `false`이므로 기존 인증
@@ -81,6 +70,51 @@ Devhub CORS는 등록한 단일 Origin에서 OIDC discovery와 JWKS의 GET,
 | `AUTH_DEVHUB_CLIENT_REDIRECT_URI` | `https://devhub.youngwon.me/auth/callback` |
 | `AUTH_DEVHUB_ORIGIN` | `https://devhub.youngwon.me` |
 | `AUTH_DEVHUB_API_AUDIENCE` | `devhub-api` (기본값 동일) |
+
+## 지속 로그인과 공통 로그아웃
+
+운영 등록 클라이언트는 동일한 `https://auth.youngwon.me` 세션을 사용합니다.
+
+| 클라이언트 | 로그인 진입점 또는 앱 | 등록 콜백 |
+| --- | --- | --- |
+| `portfolio-user` | `https://youngwon.me/account/auth/login` | `https://youngwon.me/account/auth/callback` |
+| `portfolio-admin` | `https://youngwon.me/admin/auth/login` | `https://youngwon.me/admin/auth/callback` |
+| `devhub-web` | `https://devhub.youngwon.me/` | `https://devhub.youngwon.me/auth/callback` |
+
+보호 API 요청에 필요한 앱 자격 증명이 없거나 만료됐으면, 등록 콜백을 사용하는
+최상위 브라우저 탐색으로 `prompt=none` 인가를 한 번 시도합니다. 기존 Authorization Code,
+S256 PKCE, `state`, `nonce`, 클라이언트 인증을 그대로 사용합니다. 기존 ID 토큰을
+`id_token_hint`로 보내면 서명, issuer, 클라이언트와 사용자가 일치해야 합니다. 세션을
+복구할 수 없거나 사용자가 바뀌었으면 `login_required`, 요청 클라이언트의 권한이
+없으면 `access_denied`와 원래 `state`를 반환합니다. 앱은 자동 재시도를 중단하고
+사용자가 로그인하거나 계정을 전환할 수 있게 합니다. 공개 Blog와 공개 SDK 조회는
+기존처럼 로그인 없이 접근할 수 있습니다.
+
+사용자가 계정 전환을 선택하면 `prompt=select_account`를 보냅니다. Google 계정
+선택이 성공하면 이전 중앙 세션을 철회하고 새 세션에서 원래 인가를 완료합니다.
+선택을 취소하면 `access_denied`와 원래 `state`를 반환하고 기존 세션을 사용할 수 있습니다.
+
+명시적 공통 로그아웃은 브라우저에서 `POST https://auth.youngwon.me/session/logout`으로
+호출합니다. `credentials: "include"` 및 `X-Auth-Session: logout`을 보내며, 서버는 등록
+콜백의 정확한 Origin과 헤더를 검사합니다. `204`는 중앙 세션이 종료되었음을 뜻하며
+앱이 자체 복귀 경로를 선택합니다. Portfolio는 `/admin`과 `/account`의 앱 쿠키를 모두
+정리하고, DevHub는 메모리의 토큰을 지웁니다. Gateway가 이미 받은 JWT는 최대 5분간
+유효합니다. 다른 앱은 자체 자격 증명이 만료된 뒤, 중앙 세션에서 새 토큰을 받을 수
+없음을 확인합니다. 다른 기기와 Google 자체의 로그인은 유지됩니다.
+
+운영 쿠키 `__Host-youngwon-sso`는 auth 호스트만 받으며 `Secure`, `HttpOnly`, `SameSite=Lax`
+및 `Path=/`를 사용합니다. Oracle에는 쿠키 검증용 해시만 저장합니다. 서버가 설정한
+유휴 기한은 24시간, 절대 기한은 최초 Google 로그인 후 7일입니다. 12시간이 지난 뒤
+첫 인가에서 검증 비밀을 교체하며 동시 요청에서는 이전 값을 최대 30초 동안 사용할
+수 있습니다. 현재 DB 역할은 인가와 토큰 교환 때마다 검사하고, 중앙 세션 종료·만료
+후에는 이미 발급된 미교환 코드도 거부합니다. OAuth refresh token을 발급하지 않습니다.
+
+서버 재시작 후 Oracle 세션으로 새 인가를 시작할 수 있습니다. 진행 중이던 Google 인증
+및 미교환 코드는 프로세스 재시작 시 다시 시작해야 합니다. V2 마이그레이션은 테이블을
+추가하며 기존 회원·역할이나 앱 쿠키를 폐기하지 않습니다. 최초 전환 시 구버전의 메모리
+기반 중앙 세션은 기존 재시작 정책에 따라 사라지고, 다음 Google 로그인부터 지속 쿠키가
+발급됩니다. 운영자가 계정의 모든 중앙 세션을 철회해야 하는 경우 해당 회원의
+`auth_browser_sessions.user_id` 행을 삭제하면 됩니다.
 
 ## Google 로그인
 
@@ -101,6 +135,7 @@ Flyway의 `V1__create_users_and_roles.sql`은 운영과 로컬의 Auth Server DB
 | `auth_users` | 회원 ID, 고유 Google `sub`, 이메일과 로그인 시각 |
 | `auth_roles` | `USER`, `ADMIN` 역할 정의 |
 | `auth_user_roles` | 회원과 역할의 다대다 매핑 |
+| `auth_browser_sessions` | V2가 추가하는 중앙 브라우저 세션의 사용자, 검증 해시와 만료 기한 |
 
 고정 관리자 한 명은 선택 환경변수 `AUTH_ADMIN_GOOGLE_SUB`에 검증된 Google `sub` 원문을 지정할 수 있습니다. 해당 계정이 Google 로그인을 마칠 때 DB에 `ADMIN` 역할을 추가하거나 복구합니다. 값을 비워 두면 수동 부여만 사용합니다. 고정 관리자 교체·해제 시 설정을 먼저 변경해 재배포한 뒤 이전 계정의 DB 역할을 회수합니다.
 
@@ -186,7 +221,7 @@ keytool -genkeypair -alias auth-signing -keyalg RSA -keysize 2048 \
   -keystore oidc-signing.p12
 ```
 
-로컬 프로필에서 키스토어를 생략하면 시작 시 RSA 키를 생성하므로 재시작하면 이전 토큰의 서명을 확인할 수 없습니다. 로그인 세션과 인증 코드는 메모리에 저장됩니다.
+로컬 프로필에서 키스토어를 생략하면 시작 시 RSA 키를 생성하므로 재시작하면 이전 토큰의 서명을 확인할 수 없습니다. 브라우저 세션은 Oracle에 저장되며 인증 코드는 메모리에 저장됩니다.
 
 ## 컨테이너 릴리스
 

@@ -13,6 +13,7 @@ import org.springframework.context.annotation.Configuration
 import org.springframework.core.annotation.Order
 import org.springframework.core.env.Environment
 import org.springframework.core.io.ResourceLoader
+import org.springframework.http.HttpMethod
 import org.springframework.http.MediaType
 import org.springframework.security.authentication.AnonymousAuthenticationToken
 import org.springframework.security.config.annotation.web.builders.HttpSecurity
@@ -40,6 +41,8 @@ import org.springframework.security.oauth2.server.authorization.authentication.O
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeRequestAuthenticationValidator.DEFAULT_SCOPE_VALIDATOR
 import org.springframework.security.oauth2.server.authorization.client.InMemoryRegisteredClientRepository
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClient
+import org.springframework.security.oauth2.server.authorization.oidc.authentication.OidcLogoutAuthenticationToken
+import org.springframework.security.oauth2.server.authorization.oidc.web.authentication.OidcLogoutAuthenticationSuccessHandler
 import org.springframework.security.oauth2.server.authorization.settings.AuthorizationServerSettings
 import org.springframework.security.oauth2.server.authorization.settings.ClientSettings
 import org.springframework.security.oauth2.server.authorization.settings.TokenSettings
@@ -48,6 +51,9 @@ import org.springframework.security.oauth2.server.authorization.token.OAuth2Toke
 import org.springframework.security.web.SecurityFilterChain
 import org.springframework.security.web.access.intercept.AuthorizationFilter
 import org.springframework.security.web.authentication.LoginUrlAuthenticationEntryPoint
+import org.springframework.security.web.authentication.logout.LogoutFilter
+import org.springframework.security.web.authentication.logout.SecurityContextLogoutHandler
+import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher
 import org.springframework.security.web.util.matcher.MediaTypeRequestMatcher
 import org.springframework.web.cors.CorsConfiguration
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource
@@ -58,9 +64,13 @@ import java.time.Duration
 class SecurityConfig(
     private val properties: AuthProperties,
     private val users: AuthUserRepository,
+    private val browserSessions: BrowserSessions,
+    private val sessionRepository: BrowserSessionRepository,
     googleRegistrations: ClientRegistrationRepository,
 ) {
-    private val devhubPrompts = properties.devhub?.let { DevhubAuthorizationPrompts(it.id, googleRegistrations) }
+    private val prompts = AuthorizationPrompts(
+        setOfNotNull(properties.client.id, properties.userClient.id, properties.devhub?.id), googleRegistrations,
+    )
 
     @Bean
     @Order(1)
@@ -68,6 +78,18 @@ class SecurityConfig(
         http.oauth2AuthorizationServer { authorizationServer ->
             http.securityMatcher(authorizationServer.endpointsMatcher)
             authorizationServer.oidc { oidc ->
+                oidc.logoutEndpoint { endpoint ->
+                    val success = OidcLogoutAuthenticationSuccessHandler()
+                    val invalidate = SecurityContextLogoutHandler()
+                    success.setLogoutHandler { request, response, authentication ->
+                        val logout = authentication as OidcLogoutAuthenticationToken
+                        if (logout.isPrincipalAuthenticated) {
+                            browserSessions.revoke(request, response)
+                            invalidate.logout(request, response, logout.principal as Authentication)
+                        }
+                    }
+                    endpoint.logoutResponseHandler(success)
+                }
                 if (properties.devhub != null) {
                     oidc.providerConfigurationEndpoint { endpoint ->
                         endpoint.providerConfigurationCustomizer { metadata ->
@@ -88,7 +110,7 @@ class SecurityConfig(
                 }
             }
             authorizationServer.authorizationEndpoint { endpoint ->
-                devhubPrompts?.let { endpoint.authorizationRequestConverter(it::convert) }
+                endpoint.authorizationRequestConverter(prompts::convert)
                 endpoint.authenticationProviders { providers ->
                     providers.filterIsInstance<OAuth2AuthorizationCodeRequestAuthenticationProvider>().forEach {
                         it.setAuthenticationValidator(
@@ -98,12 +120,11 @@ class SecurityConfig(
                 }
             }
         }
+        http.addFilterBefore(browserSessions.authorizationFilter(), LogoutFilter::class.java)
         // Spring validates authorization requests before AuthorizationFilter, including for signed-in users.
-        devhubPrompts?.let {
-            http.addFilterBefore(it.authorizationFilter(jwkSource, properties.issuer), AuthorizationFilter::class.java)
-        }
+        http.addFilterBefore(prompts.authorizationFilter(jwkSource, properties.issuer), AuthorizationFilter::class.java)
         http.authorizeHttpRequests { it.anyRequest().authenticated() }
-        configureDevhubCors(http)
+        configureCors(http)
         http.exceptionHandling {
             it.defaultAuthenticationEntryPointFor(
                 LoginUrlAuthenticationEntryPoint("/oauth2/authorization/google"),
@@ -120,16 +141,21 @@ class SecurityConfig(
         googleRegistrations: ClientRegistrationRepository,
         googleUserService: OAuth2UserService<OidcUserRequest, OidcUser>,
     ): SecurityFilterChain {
-        http.authorizeHttpRequests { it.anyRequest().authenticated() }
-        configureDevhubCors(http)
+        val logoutRequest = PathPatternRequestMatcher.withDefaults().matcher(HttpMethod.POST, BrowserSessions.LOGOUT_PATH)
+        http.authorizeHttpRequests { it.requestMatchers(logoutRequest).permitAll().anyRequest().authenticated() }
+        // The browser API requires an exact Origin and a preflighted logout header in place of the form CSRF token.
+        http.csrf { it.ignoringRequestMatchers(logoutRequest) }
+        http.logout { logout -> logout.addLogoutHandler { request, response, _ -> browserSessions.revoke(request, response) } }
+        configureCors(http)
         http.oauth2Login { login ->
             login.clientRegistrationRepository(googleRegistrations)
             login.userInfoEndpoint { it.oidcUserService(googleUserService) }
-            devhubPrompts?.let { prompts ->
-                login.authorizationEndpoint { it.authorizationRequestRepository(prompts.authorizationRequests) }
-                login.successHandler(prompts.successHandler)
-                login.failureHandler(prompts.failureHandler)
+            login.authorizationEndpoint { it.authorizationRequestRepository(prompts.authorizationRequests) }
+            login.successHandler { request, response, authentication ->
+                browserSessions.start(request, response, authentication)
+                prompts.successHandler.onAuthenticationSuccess(request, response, authentication)
             }
+            login.failureHandler(prompts.failureHandler)
         }
         return http.build()
     }
@@ -158,20 +184,27 @@ class SecurityConfig(
             .tokenSettings(TokenSettings.builder().accessTokenTimeToLive(Duration.ofMinutes(5)).build())
             .build()
 
-    private fun configureDevhubCors(http: HttpSecurity) {
-        val devhub = properties.devhub ?: return
+    private fun configureCors(http: HttpSecurity) {
         val source = UrlBasedCorsConfigurationSource()
-        val read = CorsConfiguration().apply {
-            allowedOrigins = listOf(devhub.origin)
-            allowedMethods = listOf("GET")
-            allowedHeaders = listOf("Accept")
-            allowCredentials = false
+        properties.devhub?.let { devhub ->
+            val read = CorsConfiguration().apply {
+                allowedOrigins = listOf(devhub.origin)
+                allowedMethods = listOf("GET")
+                allowedHeaders = listOf("Accept")
+                allowCredentials = false
+            }
+            source.registerCorsConfiguration("/.well-known/openid-configuration", read)
+            source.registerCorsConfiguration("/oauth2/jwks", read)
+            source.registerCorsConfiguration("/oauth2/token", CorsConfiguration(read).apply {
+                allowedMethods = listOf("POST")
+                allowedHeaders = listOf("Accept", "Content-Type")
+            })
         }
-        source.registerCorsConfiguration("/.well-known/openid-configuration", read)
-        source.registerCorsConfiguration("/oauth2/jwks", read)
-        source.registerCorsConfiguration("/oauth2/token", CorsConfiguration(read).apply {
+        source.registerCorsConfiguration(BrowserSessions.LOGOUT_PATH, CorsConfiguration().apply {
+            allowedOrigins = browserSessions.logoutOrigins.toList()
             allowedMethods = listOf("POST")
-            allowedHeaders = listOf("Accept", "Content-Type")
+            allowedHeaders = listOf(BrowserSessions.LOGOUT_HEADER)
+            allowCredentials = true
         })
         http.cors { it.configurationSource(source) }
     }
@@ -206,8 +239,11 @@ class SecurityConfig(
         else -> USER_ROLE in roles
     }
 
-    private fun currentRoles(principal: Authentication): Set<String> =
-        (principal.principal as? GoogleUser)?.let { users.rolesFor(it.subject) }.orEmpty()
+    private fun currentRoles(principal: Authentication): Set<String> = when (val user = principal.principal) {
+        is BrowserIdentity -> users.rolesFor(user.subject)
+        is GoogleUser -> users.rolesFor(user.subject)
+        else -> emptySet()
+    }
 
     @Bean
     fun authorizationServerSettings(): AuthorizationServerSettings =
@@ -221,14 +257,19 @@ class SecurityConfig(
             val audience = if (context.registeredClient.clientId == devhub?.id) devhub.apiAudience else properties.apiAudience
             context.claims.audience(listOf(audience))
             val clientId = context.registeredClient.clientId
+            val browserIdentity = principal.principal as? BrowserIdentity
             val roles = currentRoles(principal)
-            if (!allowsClient(clientId, roles)) {
+            if (!allowsClient(clientId, roles) || (browserIdentity != null && !sessionRepository.isActive(browserIdentity.sessionId))) {
                 throw OAuth2AuthenticationException(OAuth2Error("invalid_grant"))
             }
             context.claims.claim("roles", if (clientId == properties.client.id || clientId == devhub?.id) roles.sorted() else listOf(USER_ROLE))
         } else if (context.tokenType.value == OidcParameterNames.ID_TOKEN && OidcScopes.EMAIL in context.authorizedScopes) {
-            val user = principal.principal as? GoogleUser ?: return@OAuth2TokenCustomizer
-            context.claims.claim("email", user.email)
+            val email = when (val user = principal.principal) {
+                is BrowserIdentity -> user.email
+                is GoogleUser -> user.email
+                else -> return@OAuth2TokenCustomizer
+            }
+            context.claims.claim("email", email)
             context.claims.claim("email_verified", true)
         }
     }

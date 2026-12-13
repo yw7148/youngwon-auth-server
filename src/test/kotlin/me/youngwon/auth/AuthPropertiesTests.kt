@@ -51,7 +51,8 @@ class AuthPropertiesTests {
             val properties = it.getBean(AuthProperties::class.java)
             assertThat(properties.devhub).isNull()
             val security = SecurityConfig(
-                properties, mock(AuthUserRepository::class.java), mock(ClientRegistrationRepository::class.java),
+                properties, mock(AuthUserRepository::class.java), mock(BrowserSessions::class.java),
+                mock(BrowserSessionRepository::class.java), mock(ClientRegistrationRepository::class.java),
             )
             val clients = security.registeredClients(security.passwordEncoder())
             assertThat(clients.findByClientId("devhub-web")).isNull()

@@ -36,7 +36,7 @@ import org.springframework.web.util.UriUtils
 import java.io.Serializable
 import java.nio.charset.StandardCharsets.UTF_8
 
-internal class DevhubAuthorizationPrompts(private val clientId: String, registrations: ClientRegistrationRepository) {
+internal class AuthorizationPrompts(private val clientIds: Set<String>, registrations: ClientRegistrationRepository) {
     private val codeRequestConverter = OAuth2AuthorizationCodeRequestAuthenticationConverter()
     private val googleResolver = DefaultOAuth2AuthorizationRequestResolver(registrations, "/oauth2/authorization")
     private val redirects = DefaultRedirectStrategy()
@@ -56,11 +56,11 @@ internal class DevhubAuthorizationPrompts(private val clientId: String, registra
     }
 
     fun convert(request: HttpServletRequest): OAuth2AuthorizationCodeRequestAuthenticationToken? {
-        if (request.getParameter(OAuth2ParameterNames.CLIENT_ID) != clientId) return null
+        if (request.getParameter(OAuth2ParameterNames.CLIENT_ID) !in clientIds) return null
         val codeRequest = codeRequestConverter.convert(request) as? OAuth2AuthorizationCodeRequestAuthenticationToken
             ?: return null
         val prompt = codeRequest.additionalParameters[PROMPT]
-        if (codeRequest.clientId != clientId || OidcScopes.OPENID !in codeRequest.scopes ||
+        if (codeRequest.clientId !in clientIds || OidcScopes.OPENID !in codeRequest.scopes ||
             OAuth2ParameterNames.REQUEST_URI in codeRequest.additionalParameters
         ) return codeRequest
 
@@ -103,7 +103,7 @@ internal class DevhubAuthorizationPrompts(private val clientId: String, registra
         hintDecoder: NimbusJwtDecoder,
     ): String? {
         val principal = codeRequest.principal as? Authentication
-        if (principal == null || !principal.isAuthenticated || principal.principal !is GoogleUser) return LOGIN_REQUIRED
+        if (principal == null || !principal.isAuthenticated || principal is AnonymousAuthenticationToken) return LOGIN_REQUIRED
         if (ID_TOKEN_HINT !in codeRequest.additionalParameters) return null
 
         val hint = codeRequest.additionalParameters[ID_TOKEN_HINT] as? String ?: return OAuth2ErrorCodes.INVALID_REQUEST
@@ -112,6 +112,7 @@ internal class DevhubAuthorizationPrompts(private val clientId: String, registra
         } catch (_: JwtException) {
             return OAuth2ErrorCodes.INVALID_REQUEST
         }
+        val clientId = codeRequest.clientId
         if (identity.audience != listOf(clientId) || identity.getClaimAsString(IdTokenClaimNames.AZP) != clientId) {
             return OAuth2ErrorCodes.INVALID_REQUEST
         }
@@ -186,8 +187,8 @@ internal class DevhubAuthorizationPrompts(private val clientId: String, registra
         private const val SELECT_ACCOUNT = "select_account"
         private const val ID_TOKEN_HINT = "id_token_hint"
         private const val LOGIN_REQUIRED = "login_required"
-        private val SELECTION = DevhubAuthorizationPrompts::class.java.name + ".selection"
-        private val CODE_REQUEST = DevhubAuthorizationPrompts::class.java.name + ".codeRequest"
+        private val SELECTION = AuthorizationPrompts::class.java.name + ".selection"
+        private val CODE_REQUEST = AuthorizationPrompts::class.java.name + ".codeRequest"
         private val anonymous = AnonymousAuthenticationToken(
             SELECT_ACCOUNT, "anonymousUser", AuthorityUtils.createAuthorityList("ROLE_ANONYMOUS"),
         )

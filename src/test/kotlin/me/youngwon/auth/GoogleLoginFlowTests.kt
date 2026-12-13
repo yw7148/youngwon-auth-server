@@ -13,9 +13,11 @@ import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.springframework.beans.factory.annotation.Autowired
+import org.springframework.boot.builder.SpringApplicationBuilder
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.test.context.TestConfiguration
 import org.springframework.boot.test.web.server.LocalServerPort
+import org.springframework.boot.web.server.servlet.context.ServletWebServerApplicationContext
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Import
 import org.springframework.context.annotation.Primary
@@ -36,6 +38,7 @@ import org.testcontainers.oracle.OracleContainer
 import org.testcontainers.utility.DockerImageName
 import tools.jackson.databind.json.JsonMapper
 import java.net.CookieManager
+import java.net.HttpCookie
 import java.net.InetSocketAddress
 import java.net.URI
 import java.net.URLDecoder
@@ -75,7 +78,8 @@ class GoogleLoginFlowTests @Autowired constructor(
     private val users: AuthUserRepository,
 ) {
     private val origin = "http://127.0.0.1:$port"
-    private val http = HttpClient.newBuilder().cookieHandler(CookieManager()).build()
+    private val browserCookies = BrowserCookies()
+    private val http = HttpClient.newBuilder().cookieHandler(browserCookies).build()
     private val json = JsonMapper.builder().build()
 
     @BeforeEach
@@ -250,9 +254,7 @@ class GoogleLoginFlowTests @Autowired constructor(
         val provider = redirect(get(accountSelection("state" to "canceled+state")))
         assertThat(query(provider)["prompt"]).isEqualTo("select_account")
 
-        val otherClientRequest = query(authorization(USER_CLIENT, USER_CALLBACK, "openid email")) +
-            ("prompt" to "select_account")
-        val otherClient = redirect(get(URI.create("$origin/oauth2/authorize?${form(otherClientRequest)}")))
+        val otherClient = redirect(get(silentAuthorization(USER_CLIENT, USER_CALLBACK, "openid email")))
         assertThat(otherClient.toString().substringBefore('?')).isEqualTo(USER_CALLBACK)
         assertThat(query(otherClient)["code"]).isNotBlank()
 
@@ -296,6 +298,26 @@ class GoogleLoginFlowTests @Autowired constructor(
     }
 
     @Test
+    fun `Portfolio can start account selection and share the new identity with Devhub`() {
+        login(USER_CLIENT, USER_CALLBACK, "openid email")
+        val fields = query(authorization(USER_CLIENT, USER_CALLBACK, "openid email")) + ("prompt" to "select_account")
+        val provider = redirect(get(URI.create("$origin/oauth2/authorize?${form(fields)}")))
+        assertThat(query(provider)["prompt"]).isEqualTo("select_account")
+        google.subject = "portfolio-selected-user"
+        val result = redirect(get(redirect(get(redirect(get(provider))))))
+        assertThat(result.toString().substringBefore('?')).isEqualTo(USER_CALLBACK)
+        val code = requireNotNull(query(result)["code"])
+        val portfolioTokens = token(code, USER_CLIENT, USER_SECRET, USER_CALLBACK)
+        assertThat(portfolioTokens.statusCode()).isEqualTo(200)
+        val portfolioIdentity = decoder().decode(json.readTree(portfolioTokens.body())["id_token"].asString())
+        assertThat(portfolioIdentity.subject).isEqualTo("google:portfolio-selected-user")
+
+        val devhub = redirect(get(silentAuthorization(DEVHUB_CLIENT, DEVHUB_CALLBACK)))
+        assertThat(decoder().decode(devhubIdentity(requireNotNull(query(devhub)["code"]))).subject)
+            .isEqualTo(portfolioIdentity.subject)
+    }
+
+    @Test
     fun `Devhub can silently exchange a new PKCE code for the same signed-in user`() {
         val hint = devhubIdentity(login(DEVHUB_CLIENT, DEVHUB_CALLBACK, "openid"))
         val callback = redirect(get(devhubAuthorization(
@@ -309,6 +331,124 @@ class GoogleLoginFlowTests @Autowired constructor(
 
         val malformed = redirect(get(devhubAuthorization("prompt" to "none", "id_token_hint" to "invalid")))
         assertThat(query(malformed)["error"]).isEqualTo("invalid_request")
+    }
+
+    @Test
+    fun `registered clients recover from the persistent cookie after browser and issuer restart`() {
+        val first = redirect(get(authorization(USER_CLIENT, USER_CALLBACK, "openid email")))
+        val callback = redirect(get(redirect(get(first))))
+        val signIn = get(callback)
+        val cookieHeader = signIn.headers().allValues("Set-Cookie").single { it.startsWith("$SSO_COOKIE=") }
+        assertThat(cookieHeader).contains("Secure", "HttpOnly", "SameSite=Lax", "Path=/", "Max-Age=604800")
+            .doesNotContain("Domain=")
+        val userCallback = redirect(get(redirect(signIn)))
+        assertThat(token(requireNotNull(query(userCallback)["code"]), USER_CLIENT, USER_SECRET, USER_CALLBACK).statusCode())
+            .isEqualTo(200)
+        grantAdmin()
+
+        // The old JVM's servlet session, authorization service, and Google client state are absent in this instance.
+        SpringApplicationBuilder(AuthServerApplication::class.java, FixtureConfig::class.java)
+            .profiles("local")
+            .run(
+                "--server.port=0", "--auth.issuer=$ISSUER", "--auth.api-audience=test-portfolio-api",
+                "--auth.google.client-id=fixture-client", "--auth.google.client-secret=fixture-secret",
+                "--spring.datasource.url=${oracle.jdbcUrl}", "--spring.datasource.username=${oracle.username}",
+                "--spring.datasource.password=${oracle.password}",
+            ).use { restarted ->
+                val webServer = requireNotNull((restarted as ServletWebServerApplicationContext).webServer)
+                val otherOrigin = "http://127.0.0.1:${webServer.port}"
+                val reopened = browserWith(requireNotNull(browserCookies.persistent), otherOrigin)
+                for ((client, callbackUri, scope, secret) in listOf(
+                    ClientFlow(USER_CLIENT, USER_CALLBACK, "openid email", USER_SECRET),
+                    ClientFlow(ADMIN_CLIENT, ADMIN_CALLBACK, "openid", ADMIN_SECRET),
+                    ClientFlow(DEVHUB_CLIENT, DEVHUB_CALLBACK, "openid", null),
+                )) {
+                    val result = redirect(get(silentAuthorization(client, callbackUri, scope, otherOrigin), browser = reopened))
+                    assertThat(result.toString().substringBefore('?')).isEqualTo(callbackUri)
+                    val newTokens = token(requireNotNull(query(result)["code"]), client, secret, callbackUri, tokenOrigin = otherOrigin)
+                    assertThat(newTokens.statusCode()).isEqualTo(200)
+                    val access = decoder(otherOrigin).decode(json.readTree(newTokens.body())["access_token"].asString())
+                    assertThat(access.subject).isEqualTo("google:fixture-user")
+                    assertThat(access.audience).containsExactly(if (client == DEVHUB_CLIENT) "devhub-api" else "test-portfolio-api")
+                }
+
+                jdbc.update("DELETE FROM auth_user_roles WHERE role_id = (SELECT id FROM auth_roles WHERE name = 'ADMIN')")
+                val denied = redirect(get(silentAuthorization(ADMIN_CLIENT, ADMIN_CALLBACK, endpoint = otherOrigin), browser = reopened))
+                assertThat(query(denied)["error"]).isEqualTo("access_denied")
+                val devhub = redirect(get(silentAuthorization(DEVHUB_CLIENT, DEVHUB_CALLBACK, endpoint = otherOrigin), browser = reopened))
+                val devhubTokens = token(requireNotNull(query(devhub)["code"]), DEVHUB_CLIENT, null, DEVHUB_CALLBACK, tokenOrigin = otherOrigin)
+                val devhubAccess = decoder(otherOrigin).decode(json.readTree(devhubTokens.body())["access_token"].asString())
+                assertThat(devhubAccess.getClaimAsStringList("roles")).containsExactly("USER")
+                jdbc.update("DELETE FROM auth_user_roles")
+                val afterRevocation = browserWith(requireNotNull(browserCookies.persistent), otherOrigin)
+                val allRevoked = redirect(get(silentAuthorization(DEVHUB_CLIENT, DEVHUB_CALLBACK, endpoint = otherOrigin), browser = afterRevocation))
+                assertThat(query(allRevoked)["error"]).isEqualTo("access_denied")
+            }
+    }
+
+    @Test
+    fun `persistent cookie rotates without extending its absolute deadline and has a bounded overlap`() {
+        login(DEVHUB_CLIENT, DEVHUB_CALLBACK, "openid")
+        val original = requireNotNull(browserCookies.persistent)
+        val expiresAt = jdbc.queryForObject("SELECT expires_at FROM auth_browser_sessions", Long::class.java)
+        jdbc.update("UPDATE auth_browser_sessions SET rotate_after = 0")
+
+        val request = HttpRequest.newBuilder(silentAuthorization(DEVHUB_CLIENT, DEVHUB_CALLBACK))
+            .header("Accept", "text/html").build()
+        val first = browserWith(original).sendAsync(request, HttpResponse.BodyHandlers.ofString())
+        val second = browserWith(original).sendAsync(request, HttpResponse.BodyHandlers.ofString())
+        val responses = listOf(first.get(10, TimeUnit.SECONDS), second.get(10, TimeUnit.SECONDS))
+        responses.forEach { assertThat(query(redirect(it))["code"]).isNotBlank() }
+        val replacement = responses.flatMap { it.headers().allValues("Set-Cookie") }.single { it.startsWith("$SSO_COOKIE=") }
+        val newCookie = HttpCookie.parse(replacement).single()
+        assertThat(newCookie.value).isNotEqualTo(original.value)
+        assertThat(jdbc.queryForObject("SELECT expires_at FROM auth_browser_sessions", Long::class.java)).isEqualTo(expiresAt)
+
+        jdbc.update("UPDATE auth_browser_sessions SET previous_until = 0")
+        assertLoginRequired(redirect(get(silentAuthorization(DEVHUB_CLIENT, DEVHUB_CALLBACK), browser = browserWith(original))), "service-state")
+        assertThat(query(redirect(get(silentAuthorization(DEVHUB_CLIENT, DEVHUB_CALLBACK), browser = browserWith(newCookie))))["code"])
+            .isNotBlank()
+    }
+
+    @Test
+    fun `central logout checks origin and header then revokes the cookie and unexchanged codes`() {
+        val exchanged = login(DEVHUB_CLIENT, DEVHUB_CALLBACK, "openid")
+        val issued = token(exchanged, DEVHUB_CLIENT, null, DEVHUB_CALLBACK)
+        val cookie = requireNotNull(browserCookies.persistent)
+        val reopened = browserWith(cookie)
+        val pending = requireNotNull(query(redirect(get(silentAuthorization(DEVHUB_CLIENT, DEVHUB_CALLBACK), browser = reopened)))["code"])
+
+        assertThat(preflight("/session/logout", DEVHUB_ORIGIN, "POST", "X-Auth-Session").headers()
+            .firstValue("Access-Control-Allow-Credentials")).hasValue("true")
+        assertThat(logout("https://unregistered.youngwon.me", "logout", reopened).statusCode()).isEqualTo(403)
+        assertThat(logout(null, "logout", reopened).statusCode()).isEqualTo(403)
+        assertThat(logout(DEVHUB_ORIGIN, null, reopened).statusCode()).isEqualTo(403)
+        assertThat(query(redirect(get(silentAuthorization(DEVHUB_CLIENT, DEVHUB_CALLBACK), browser = reopened)))["code"]).isNotBlank()
+
+        val ended = logout(DEVHUB_ORIGIN, "logout", reopened)
+        assertThat(ended.statusCode()).isEqualTo(204)
+        assertThat(ended.headers().firstValue("Access-Control-Allow-Origin")).hasValue(DEVHUB_ORIGIN)
+        assertThat(ended.headers().allValues("Set-Cookie")).anyMatch { it.startsWith("$SSO_COOKIE=") && "Max-Age=0" in it }
+        assertThat(logout(DEVHUB_ORIGIN, "logout", reopened).statusCode()).isEqualTo(204)
+        assertLoginRequired(redirect(get(silentAuthorization(DEVHUB_CLIENT, DEVHUB_CALLBACK), browser = browserWith(cookie))), "service-state")
+        assertLoginRequired(redirect(get(silentAuthorization(DEVHUB_CLIENT, DEVHUB_CALLBACK))), "service-state")
+        val invalid = token(pending, DEVHUB_CLIENT, null, DEVHUB_CALLBACK)
+        assertThat(json.readTree(invalid.body())["error"].asString()).isEqualTo("invalid_grant")
+        assertThat(decoder().decode(json.readTree(issued.body())["access_token"].asString()).expiresAt).isAfter(Instant.now())
+    }
+
+    @Test
+    fun `idle and absolute expiry require interaction after browser reopen and allow a new login`() {
+        for (deadline in listOf("idle_until", "expires_at")) {
+            login(DEVHUB_CLIENT, DEVHUB_CALLBACK, "openid")
+            val expired = browserWith(requireNotNull(browserCookies.persistent))
+            val pending = requireNotNull(query(redirect(get(silentAuthorization(DEVHUB_CLIENT, DEVHUB_CALLBACK))))["code"])
+            jdbc.update("UPDATE auth_browser_sessions SET $deadline = 0")
+            assertLoginRequired(redirect(get(silentAuthorization(DEVHUB_CLIENT, DEVHUB_CALLBACK), browser = expired)), "service-state")
+            val invalid = token(pending, DEVHUB_CLIENT, null, DEVHUB_CALLBACK)
+            assertThat(json.readTree(invalid.body())["error"].asString()).isEqualTo("invalid_grant")
+        }
+        assertThat(devhubIdentity(login(DEVHUB_CLIENT, DEVHUB_CALLBACK, "openid"))).isNotBlank()
     }
 
     @Test
@@ -328,6 +468,8 @@ class GoogleLoginFlowTests @Autowired constructor(
     @Test
     fun `Devhub silent requests with the previous account hint cannot authorize the newly selected account`() {
         val hint = devhubIdentity(login(DEVHUB_CLIENT, DEVHUB_CALLBACK, "openid"))
+        val previous = requireNotNull(browserCookies.persistent)
+        val pending = requireNotNull(query(redirect(get(silentAuthorization(DEVHUB_CLIENT, DEVHUB_CALLBACK))))["code"])
         val provider = redirect(get(accountSelection()))
         google.subject = "selected-user"
         val resume = redirect(get(redirect(get(provider))))
@@ -337,6 +479,9 @@ class GoogleLoginFlowTests @Autowired constructor(
 
         val mismatch = redirect(get(devhubAuthorization("prompt" to "none", "id_token_hint" to hint, "state" to "old+user")))
         assertLoginRequired(mismatch, "old+user")
+        assertLoginRequired(redirect(get(silentAuthorization(DEVHUB_CLIENT, DEVHUB_CALLBACK), browser = browserWith(previous))), "service-state")
+        assertThat(json.readTree(token(pending, DEVHUB_CLIENT, null, DEVHUB_CALLBACK).body())["error"].asString())
+            .isEqualTo("invalid_grant")
         val userSso = redirect(get(authorization(USER_CLIENT, USER_CALLBACK, "openid email")))
         assertThat(query(userSso)["code"]).isNotBlank()
     }
@@ -526,7 +671,7 @@ class GoogleLoginFlowTests @Autowired constructor(
         )).isEqualTo(1)
     }
 
-    private fun decoder() = NimbusJwtDecoder.withJwkSetUri("$origin/oauth2/jwks").build().apply {
+    private fun decoder(endpoint: String = origin) = NimbusJwtDecoder.withJwkSetUri("$endpoint/oauth2/jwks").build().apply {
         setJwtValidator(JwtValidators.createDefaultWithIssuer(ISSUER))
     }
 
@@ -553,6 +698,18 @@ class GoogleLoginFlowTests @Autowired constructor(
         return URI.create("$origin/oauth2/authorize?${form(request + fields)}")
     }
 
+    private fun silentAuthorization(client: String, callback: String, scope: String = "openid", endpoint: String = origin): URI {
+        val request = query(authorization(client, callback, scope)) + ("prompt" to "none")
+        return URI.create("$endpoint/oauth2/authorize?${form(request)}")
+    }
+
+    private fun browserWith(cookie: HttpCookie, endpoint: String = origin): HttpClient {
+        val cookies = BrowserCookies().apply { cookieStore.add(tlsUri(URI.create(endpoint)), cookie.clone() as HttpCookie) }
+        return HttpClient.newBuilder().cookieHandler(cookies).build()
+    }
+
+    private data class ClientFlow(val client: String, val callback: String, val scope: String, val secret: String?)
+
     private fun devhubIdentity(code: String): String {
         val response = token(code, DEVHUB_CLIENT, null, DEVHUB_CALLBACK)
         assertThat(response.statusCode()).isEqualTo(200)
@@ -566,7 +723,7 @@ class GoogleLoginFlowTests @Autowired constructor(
 
     private fun token(
         code: String, client: String, secret: String?, callback: String,
-        verifier: String = VERIFIER, requestOrigin: String? = null,
+        verifier: String = VERIFIER, requestOrigin: String? = null, tokenOrigin: String = origin,
     ): HttpResponse<String> {
         val fields = mutableMapOf(
             "grant_type" to "authorization_code",
@@ -574,7 +731,7 @@ class GoogleLoginFlowTests @Autowired constructor(
             "redirect_uri" to callback,
             "code_verifier" to verifier,
         )
-        val request = HttpRequest.newBuilder(URI.create("$origin/oauth2/token"))
+        val request = HttpRequest.newBuilder(URI.create("$tokenOrigin/oauth2/token"))
             .header("Content-Type", "application/x-www-form-urlencoded")
         if (secret == null) {
             fields["client_id"] = client
@@ -586,18 +743,25 @@ class GoogleLoginFlowTests @Autowired constructor(
         return http.send(request.POST(HttpRequest.BodyPublishers.ofString(form(fields))).build(), HttpResponse.BodyHandlers.ofString())
     }
 
-    private fun get(uri: URI, requestOrigin: String? = null): HttpResponse<String> {
+    private fun get(uri: URI, requestOrigin: String? = null, browser: HttpClient = http): HttpResponse<String> {
         val request = HttpRequest.newBuilder(uri).header("Accept", "text/html")
         requestOrigin?.let { request.header("Origin", it) }
-        return http.send(request.GET().build(), HttpResponse.BodyHandlers.ofString())
+        return browser.send(request.GET().build(), HttpResponse.BodyHandlers.ofString())
     }
 
-    private fun preflight(path: String, requestOrigin: String, method: String): HttpResponse<String> =
+    private fun logout(requestOrigin: String?, header: String?, browser: HttpClient): HttpResponse<String> {
+        val request = HttpRequest.newBuilder(URI.create("$origin/session/logout")).POST(HttpRequest.BodyPublishers.noBody())
+        requestOrigin?.let { request.header("Origin", it) }
+        header?.let { request.header("X-Auth-Session", it) }
+        return browser.send(request.build(), HttpResponse.BodyHandlers.ofString())
+    }
+
+    private fun preflight(path: String, requestOrigin: String, method: String, header: String = "Content-Type"): HttpResponse<String> =
         http.send(
             HttpRequest.newBuilder(URI.create("$origin$path"))
                 .header("Origin", requestOrigin)
                 .header("Access-Control-Request-Method", method)
-                .header("Access-Control-Request-Headers", "Content-Type")
+                .header("Access-Control-Request-Headers", header)
                 .method("OPTIONS", HttpRequest.BodyPublishers.noBody())
                 .build(),
             HttpResponse.BodyHandlers.ofString(),
@@ -606,6 +770,17 @@ class GoogleLoginFlowTests @Autowired constructor(
     private fun redirect(response: HttpResponse<String>): URI {
         assertThat(response.statusCode()).isEqualTo(302)
         return response.uri().resolve(response.headers().firstValue("Location").orElseThrow())
+    }
+
+    // The real ingress terminates TLS. The embedded Tomcat fixture carries the same Secure cookie over loopback.
+    private class BrowserCookies : CookieManager() {
+        val persistent: HttpCookie?
+            get() = cookieStore.cookies.singleOrNull { it.name == SSO_COOKIE }
+
+        override fun get(uri: URI, requestHeaders: Map<String, List<String>>): Map<String, List<String>> =
+            super.get(tlsUri(uri), requestHeaders)
+
+        override fun put(uri: URI, responseHeaders: Map<String, List<String>>) = super.put(tlsUri(uri), responseHeaders)
     }
 
     @TestConfiguration
@@ -650,6 +825,7 @@ class GoogleLoginFlowTests @Autowired constructor(
         }
 
         private const val ISSUER = "https://issuer.example.test"
+        private const val SSO_COOKIE = "__Host-youngwon-sso"
         private const val USER_CLIENT = "portfolio-user"
         private const val ADMIN_CLIENT = "portfolio-admin"
         private const val USER_SECRET = "local-user-client-secret"
@@ -660,6 +836,8 @@ class GoogleLoginFlowTests @Autowired constructor(
         private const val DEVHUB_ORIGIN = "http://localhost:5173"
         private const val DEVHUB_CALLBACK = "http://localhost:5173/auth/callback"
         private const val VERIFIER = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+        private fun tlsUri(uri: URI): URI = URI.create("https://${uri.rawAuthority}${uri.rawPath}")
     }
 }
 
