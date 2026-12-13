@@ -83,6 +83,7 @@ class GoogleLoginFlowTests @Autowired constructor(
         jdbc.update("DELETE FROM auth_user_roles")
         jdbc.update("DELETE FROM auth_users")
         google.emailVerified = true
+        google.cancelSelection = false
         google.subject = "fixture-user"
         google.email = "member@example.test"
     }
@@ -92,6 +93,7 @@ class GoogleLoginFlowTests @Autowired constructor(
         val first = redirect(get(authorization("portfolio-user", USER_CALLBACK, "openid email")))
         assertThat(first.path).isEqualTo("/oauth2/authorization/google")
         val provider = redirect(get(first))
+        assertThat(query(provider)).doesNotContainKey("prompt")
         assertThat(provider.host).isEqualTo("127.0.0.1")
         assertThat(provider.port).isEqualTo(google.port)
         assertThat(query(provider)["code_challenge_method"]).isEqualTo("S256")
@@ -199,6 +201,144 @@ class GoogleLoginFlowTests @Autowired constructor(
         assertThat(identity.subject).isEqualTo(access.subject)
         assertThat(identity.claims).doesNotContainKeys("email", "roles")
         assertThat(tokens.has("refresh_token")).isFalse()
+    }
+
+    @Test
+    fun `Devhub account selection replaces the signed-in user and resumes the original code request`() {
+        login(USER_CLIENT, USER_CALLBACK, "openid email")
+        jdbc.update("DELETE FROM auth_user_roles")
+
+        val state = "switch+state&value"
+        val nonce = "switch+nonce&value"
+        val provider = redirect(get(accountSelection("state" to state, "nonce" to nonce)))
+        assertThat(provider.port).isEqualTo(google.port)
+        assertThat(query(provider)).containsEntry("prompt", "select_account").containsEntry("code_challenge_method", "S256")
+        assertThat(query(provider)["state"]).isNotEqualTo(state)
+
+        google.subject = "selected-user"
+        google.email = "selected@example.test"
+        val googleCallback = redirect(get(provider))
+        val resume = redirect(get(googleCallback))
+        assertThat(resume.path).isEqualTo("/oauth2/authorize")
+        assertThat(query(resume)).doesNotContainKey("prompt")
+        val callback = redirect(get(resume))
+        assertThat(callback.toString().substringBefore('?')).isEqualTo(DEVHUB_CALLBACK)
+        assertThat(query(callback)["state"]).isEqualTo(state)
+
+        val response = token(requireNotNull(query(callback)["code"]), DEVHUB_CLIENT, null, DEVHUB_CALLBACK)
+        assertThat(response.statusCode()).isEqualTo(200)
+        val tokens = json.readTree(response.body())
+        val decoder = decoder()
+        val access = decoder.decode(tokens["access_token"].asString())
+        val identity = decoder.decode(tokens["id_token"].asString())
+        assertThat(access.subject).isEqualTo("google:selected-user")
+        assertThat(access.getClaimAsStringList("roles")).containsExactly("USER")
+        assertThat(access.audience).containsExactly("devhub-api")
+        assertThat(identity.subject).isEqualTo(access.subject)
+        assertThat(identity.getClaimAsString("nonce")).isEqualTo(nonce)
+
+        val sso = redirect(get(authorization(USER_CLIENT, USER_CALLBACK, "openid email")))
+        val userResponse = token(requireNotNull(query(sso)["code"]), USER_CLIENT, USER_SECRET, USER_CALLBACK)
+        assertThat(userResponse.statusCode()).isEqualTo(200)
+        assertThat(decoder.decode(json.readTree(userResponse.body())["id_token"].asString()).subject)
+            .isEqualTo(access.subject)
+    }
+
+    @Test
+    fun `canceling the Google chooser returns Devhub state and keeps the existing SSO session`() {
+        login(DEVHUB_CLIENT, DEVHUB_CALLBACK, "openid")
+        val provider = redirect(get(accountSelection("state" to "canceled+state")))
+        assertThat(query(provider)["prompt"]).isEqualTo("select_account")
+
+        val otherClientRequest = query(authorization(USER_CLIENT, USER_CALLBACK, "openid email")) +
+            ("prompt" to "select_account")
+        val otherClient = redirect(get(URI.create("$origin/oauth2/authorize?${form(otherClientRequest)}")))
+        assertThat(otherClient.toString().substringBefore('?')).isEqualTo(USER_CALLBACK)
+        assertThat(query(otherClient)["code"]).isNotBlank()
+
+        google.cancelSelection = true
+        val googleCallback = redirect(get(provider))
+        assertThat(query(googleCallback)["error"]).isEqualTo("access_denied")
+        val wrongStateCallback = URI.create(
+            "${googleCallback.toString().substringBefore('?')}?${form(query(googleCallback) + ("state" to "wrong-state"))}",
+        )
+        assertThat(redirect(get(wrongStateCallback)).path).isEqualTo("/login")
+
+        val canceled = redirect(get(googleCallback))
+        assertThat(canceled.toString().substringBefore('?')).isEqualTo(DEVHUB_CALLBACK)
+        assertThat(query(canceled)).containsExactlyInAnyOrderEntriesOf(
+            mapOf("error" to "access_denied", "state" to "canceled+state"),
+        )
+        assertThat(redirect(get(googleCallback)).path).isEqualTo("/login")
+
+        val sso = redirect(get(authorization(DEVHUB_CLIENT, DEVHUB_CALLBACK, "openid")))
+        val response = token(requireNotNull(query(sso)["code"]), DEVHUB_CLIENT, null, DEVHUB_CALLBACK)
+        assertThat(response.statusCode()).isEqualTo(200)
+        assertThat(decoder().decode(json.readTree(response.body())["id_token"].asString()).subject)
+            .isEqualTo("google:fixture-user")
+    }
+
+    @Test
+    fun `Devhub account selection validates registered redirect scope and PKCE before Google`() {
+        login(DEVHUB_CLIENT, DEVHUB_CALLBACK, "openid")
+        val unregistered = get(accountSelection("redirect_uri" to "$DEVHUB_ORIGIN/other-callback"))
+        assertThat(unregistered.statusCode()).isEqualTo(400)
+        assertThat(unregistered.headers().firstValue("Location")).isEmpty()
+
+        val invalidScope = redirect(get(accountSelection("scope" to "openid email")))
+        assertThat(query(invalidScope)["error"]).isEqualTo("invalid_scope")
+        val invalidPkce = redirect(get(accountSelection("code_challenge_method" to "plain")))
+        assertThat(query(invalidPkce)["error"]).isEqualTo("invalid_request")
+
+        val provider = redirect(get(accountSelection()))
+        assertThat(provider.port).isEqualTo(google.port)
+        assertThat(query(provider)["prompt"]).isEqualTo("select_account")
+    }
+
+    @Test
+    fun `Devhub can silently exchange a new PKCE code for the same signed-in user`() {
+        val hint = devhubIdentity(login(DEVHUB_CLIENT, DEVHUB_CALLBACK, "openid"))
+        val callback = redirect(get(devhubAuthorization(
+            "prompt" to "none", "id_token_hint" to hint, "nonce" to "renew-nonce", "state" to "renew-state",
+        )))
+        assertThat(callback.toString().substringBefore('?')).isEqualTo(DEVHUB_CALLBACK)
+        assertThat(query(callback)["state"]).isEqualTo("renew-state")
+        val identity = decoder().decode(devhubIdentity(requireNotNull(query(callback)["code"])))
+        assertThat(identity.subject).isEqualTo("google:fixture-user")
+        assertThat(identity.getClaimAsString("nonce")).isEqualTo("renew-nonce")
+
+        val malformed = redirect(get(devhubAuthorization("prompt" to "none", "id_token_hint" to "invalid")))
+        assertThat(query(malformed)["error"]).isEqualTo("invalid_request")
+    }
+
+    @Test
+    fun `Devhub silent requests return login required when the issuer session is gone`() {
+        val anonymous = redirect(get(devhubAuthorization("prompt" to "none", "state" to "no-session")))
+        assertLoginRequired(anonymous, "no-session")
+        val invalidPkce = redirect(get(devhubAuthorization("prompt" to "none", "code_challenge_method" to "plain")))
+        assertThat(query(invalidPkce)["error"]).isEqualTo("invalid_request")
+
+        val hint = devhubIdentity(login(DEVHUB_CLIENT, DEVHUB_CALLBACK, "openid"))
+        val logout = URI.create("$origin/connect/logout?${form(mapOf("id_token_hint" to hint))}")
+        assertThat(get(logout).statusCode()).isBetween(200, 399)
+        val absent = redirect(get(devhubAuthorization("prompt" to "none", "id_token_hint" to hint, "state" to "ended+session")))
+        assertLoginRequired(absent, "ended+session")
+    }
+
+    @Test
+    fun `Devhub silent requests with the previous account hint cannot authorize the newly selected account`() {
+        val hint = devhubIdentity(login(DEVHUB_CLIENT, DEVHUB_CALLBACK, "openid"))
+        val provider = redirect(get(accountSelection()))
+        google.subject = "selected-user"
+        val resume = redirect(get(redirect(get(provider))))
+        val changed = redirect(get(resume))
+        val selectedIdentity = decoder().decode(devhubIdentity(requireNotNull(query(changed)["code"])))
+        assertThat(selectedIdentity.subject).isEqualTo("google:selected-user")
+
+        val mismatch = redirect(get(devhubAuthorization("prompt" to "none", "id_token_hint" to hint, "state" to "old+user")))
+        assertLoginRequired(mismatch, "old+user")
+        val userSso = redirect(get(authorization(USER_CLIENT, USER_CALLBACK, "openid email")))
+        assertThat(query(userSso)["code"]).isNotBlank()
     }
 
     @Test
@@ -404,6 +544,26 @@ class GoogleLoginFlowTests @Autowired constructor(
         return URI.create("$origin/oauth2/authorize?${form(fields)}")
     }
 
+    private fun accountSelection(vararg fields: Pair<String, String>): URI {
+        return devhubAuthorization("prompt" to "select_account", *fields)
+    }
+
+    private fun devhubAuthorization(vararg fields: Pair<String, String>): URI {
+        val request = query(authorization(DEVHUB_CLIENT, DEVHUB_CALLBACK, "openid"))
+        return URI.create("$origin/oauth2/authorize?${form(request + fields)}")
+    }
+
+    private fun devhubIdentity(code: String): String {
+        val response = token(code, DEVHUB_CLIENT, null, DEVHUB_CALLBACK)
+        assertThat(response.statusCode()).isEqualTo(200)
+        return json.readTree(response.body())["id_token"].asString()
+    }
+
+    private fun assertLoginRequired(callback: URI, state: String) {
+        assertThat(callback.toString().substringBefore('?')).isEqualTo(DEVHUB_CALLBACK)
+        assertThat(query(callback)).containsExactlyInAnyOrderEntriesOf(mapOf("error" to "login_required", "state" to state))
+    }
+
     private fun token(
         code: String, client: String, secret: String?, callback: String,
         verifier: String = VERIFIER, requestOrigin: String? = null,
@@ -516,6 +676,8 @@ class GoogleProviderFixture : AutoCloseable {
     var email = "member@example.test"
     @Volatile
     var subject = "fixture-user"
+    @Volatile
+    var cancelSelection = false
     private val profile
         get() = mapOf(
             "sub" to subject,
@@ -527,10 +689,15 @@ class GoogleProviderFixture : AutoCloseable {
     init {
         server.createContext("/authorize") { exchange ->
             val request = query(exchange.requestURI)
-            val code = UUID.randomUUID().toString()
-            codes[code] = request
+            val result = if (cancelSelection && request["prompt"] == "select_account") {
+                "error" to "access_denied"
+            } else {
+                val code = UUID.randomUUID().toString()
+                codes[code] = request
+                "code" to code
+            }
             val callback = requireNotNull(request["redirect_uri"])
-            exchange.responseHeaders.add("Location", "$callback?${form(mapOf("code" to code, "state" to requireNotNull(request["state"])))}")
+            exchange.responseHeaders.add("Location", "$callback?${form(mapOf(result, "state" to requireNotNull(request["state"])))}")
             exchange.sendResponseHeaders(302, -1)
             exchange.close()
         }

@@ -55,6 +55,17 @@ Devhub는 동일한 issuer에서 Authorization Code + PKCE(S256)로 로그인합
 API에서 `ADMIN`을 요구하며, ID 토큰에는 역할을 포함하지 않습니다.
 기존 Portfolio 토큰의 audience, 역할 및 5분 만료 계약은 유지됩니다.
 
+사용자가 Devhub에서 계정 전환을 선택하면 인가 요청에 `prompt=select_account`를
+보냅니다. 인증 서버는 Google 계정 선택을 요청하고, 로그인 성공 후 선택한 Google
+계정의 세션으로 원래 인가 요청을 완료합니다. 계정 선택을 취소하면 Devhub 콜백에
+`error=access_denied`와 원래 `state`를 반환하며 기존 인증 세션을 계속 사용할 수
+있습니다.
+
+Devhub의 `prompt=none` 인가 요청은 기존 세션에서 처리합니다. 기존 Devhub
+ID 토큰을 `id_token_hint`로 함께 보내면 해당 토큰의 사용자와 현재 세션이
+일치해야 합니다. 세션이 없거나 사용자가 다르면 Google로 이동하지 않고
+등록된 콜백에 `error=login_required`와 원래 `state`를 반환합니다.
+
 Devhub CORS는 등록한 단일 Origin에서 OIDC discovery와 JWKS의 GET,
 토큰 엔드포인트의 POST에만 허용합니다. 브라우저 credential 전송은 필요하지
 않습니다. 로컬 기본 Origin은 `http://localhost:5173`입니다.

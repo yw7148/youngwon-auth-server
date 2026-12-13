@@ -46,6 +46,7 @@ import org.springframework.security.oauth2.server.authorization.settings.TokenSe
 import org.springframework.security.oauth2.server.authorization.token.JwtEncodingContext
 import org.springframework.security.oauth2.server.authorization.token.OAuth2TokenCustomizer
 import org.springframework.security.web.SecurityFilterChain
+import org.springframework.security.web.access.intercept.AuthorizationFilter
 import org.springframework.security.web.authentication.LoginUrlAuthenticationEntryPoint
 import org.springframework.security.web.util.matcher.MediaTypeRequestMatcher
 import org.springframework.web.cors.CorsConfiguration
@@ -57,10 +58,13 @@ import java.time.Duration
 class SecurityConfig(
     private val properties: AuthProperties,
     private val users: AuthUserRepository,
+    googleRegistrations: ClientRegistrationRepository,
 ) {
+    private val devhubPrompts = properties.devhub?.let { DevhubAuthorizationPrompts(it.id, googleRegistrations) }
+
     @Bean
     @Order(1)
-    fun authorizationServerChain(http: HttpSecurity): SecurityFilterChain {
+    fun authorizationServerChain(http: HttpSecurity, jwkSource: JWKSource<SecurityContext>): SecurityFilterChain {
         http.oauth2AuthorizationServer { authorizationServer ->
             http.securityMatcher(authorizationServer.endpointsMatcher)
             authorizationServer.oidc { oidc ->
@@ -84,6 +88,7 @@ class SecurityConfig(
                 }
             }
             authorizationServer.authorizationEndpoint { endpoint ->
+                devhubPrompts?.let { endpoint.authorizationRequestConverter(it::convert) }
                 endpoint.authenticationProviders { providers ->
                     providers.filterIsInstance<OAuth2AuthorizationCodeRequestAuthenticationProvider>().forEach {
                         it.setAuthenticationValidator(
@@ -92,6 +97,10 @@ class SecurityConfig(
                     }
                 }
             }
+        }
+        // Spring validates authorization requests before AuthorizationFilter, including for signed-in users.
+        devhubPrompts?.let {
+            http.addFilterBefore(it.authorizationFilter(jwkSource, properties.issuer), AuthorizationFilter::class.java)
         }
         http.authorizeHttpRequests { it.anyRequest().authenticated() }
         configureDevhubCors(http)
@@ -116,6 +125,11 @@ class SecurityConfig(
         http.oauth2Login { login ->
             login.clientRegistrationRepository(googleRegistrations)
             login.userInfoEndpoint { it.oidcUserService(googleUserService) }
+            devhubPrompts?.let { prompts ->
+                login.authorizationEndpoint { it.authorizationRequestRepository(prompts.authorizationRequests) }
+                login.successHandler(prompts.successHandler)
+                login.failureHandler(prompts.failureHandler)
+            }
         }
         return http.build()
     }
