@@ -35,6 +35,7 @@ import org.springframework.security.oauth2.core.oidc.endpoint.OidcParameterNames
 import org.springframework.security.oauth2.core.oidc.user.OidcUser
 import org.springframework.security.oauth2.jwt.JwtDecoder
 import org.springframework.security.oauth2.server.authorization.OAuth2TokenType
+import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AccessTokenAuthenticationToken
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeAuthenticationToken
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeRequestAuthenticationContext
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeRequestAuthenticationException
@@ -52,6 +53,7 @@ import org.springframework.security.oauth2.server.authorization.settings.ClientS
 import org.springframework.security.oauth2.server.authorization.settings.TokenSettings
 import org.springframework.security.oauth2.server.authorization.token.JwtEncodingContext
 import org.springframework.security.oauth2.server.authorization.token.OAuth2TokenCustomizer
+import org.springframework.security.oauth2.server.authorization.web.authentication.OAuth2AccessTokenResponseAuthenticationSuccessHandler
 import org.springframework.security.web.SecurityFilterChain
 import org.springframework.security.web.access.intercept.AuthorizationFilter
 import org.springframework.security.web.authentication.LoginUrlAuthenticationEntryPoint
@@ -61,6 +63,7 @@ import org.springframework.security.web.servlet.util.matcher.PathPatternRequestM
 import org.springframework.security.web.util.matcher.MediaTypeRequestMatcher
 import org.springframework.web.cors.CorsConfiguration
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource
+import tools.jackson.databind.json.JsonMapper
 import java.security.KeyStore
 import java.time.Duration
 
@@ -81,9 +84,23 @@ class SecurityConfig(
 
     @Bean
     @Order(1)
-    fun authorizationServerChain(http: HttpSecurity, jwkSource: JWKSource<SecurityContext>): SecurityFilterChain {
+    fun authorizationServerChain(
+        http: HttpSecurity, jwkSource: JWKSource<SecurityContext>, grants: McpRefreshGrants, json: JsonMapper,
+    ): SecurityFilterChain {
         http.oauth2AuthorizationServer { authorizationServer ->
             http.securityMatcher(authorizationServer.endpointsMatcher)
+            if (properties.devhubMcpEnabled) {
+                val handler = OAuth2AccessTokenResponseAuthenticationSuccessHandler()
+                handler.setAccessTokenResponseCustomizer { context ->
+                    val result = context.getAuthentication<OAuth2AccessTokenAuthenticationToken>()
+                    val client = result.registeredClient.clientId
+                    if (isMcpClient(client) && AuthorizationGrantType.REFRESH_TOKEN in result.registeredClient.authorizationGrantTypes) {
+                        context.accessTokenResponse.refreshToken(grants.issue(client))
+                    }
+                }
+                authorizationServer.tokenEndpoint { it.accessTokenResponseHandler(handler) }
+                http.addFilterBefore(McpTokenFilter(grants, properties.issuer, jwkSource, json), LogoutFilter::class.java)
+            }
             authorizationServer.oidc { oidc ->
                 oidc.logoutEndpoint { endpoint ->
                     val success = OidcLogoutAuthenticationSuccessHandler()
@@ -100,14 +117,20 @@ class SecurityConfig(
                 oidc.providerConfigurationEndpoint { endpoint ->
                     endpoint.providerConfigurationCustomizer { metadata ->
                         metadata.tokenEndpointAuthenticationMethods(::addPublicClientAuthentication)
-                        mcpRegistrationEndpoint?.let { metadata.clientRegistrationEndpoint(it).scope(DevhubMcp.SCOPE) }
+                        mcpRegistrationEndpoint?.let {
+                            metadata.clientRegistrationEndpoint(it).scope(DevhubMcp.SCOPE)
+                            metadata.tokenRevocationEndpointAuthenticationMethods(::addPublicClientAuthentication)
+                        }
                     }
                 }
             }
             authorizationServer.authorizationServerMetadataEndpoint { endpoint ->
                 endpoint.authorizationServerMetadataCustomizer { metadata ->
                     metadata.tokenEndpointAuthenticationMethods(::addPublicClientAuthentication)
-                    mcpRegistrationEndpoint?.let { metadata.clientRegistrationEndpoint(it).scope(DevhubMcp.SCOPE) }
+                    mcpRegistrationEndpoint?.let {
+                        metadata.clientRegistrationEndpoint(it).scope(DevhubMcp.SCOPE)
+                        metadata.tokenRevocationEndpointAuthenticationMethods(::addPublicClientAuthentication)
+                    }
                 }
             }
             authorizationServer.authorizationEndpoint { endpoint ->

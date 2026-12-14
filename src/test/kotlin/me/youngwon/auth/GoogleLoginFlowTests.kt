@@ -365,6 +365,15 @@ class GoogleLoginFlowTests @Autowired constructor(
                     assertThat(discovery.path("scopes_supported").map { it.asString() }).doesNotContain(DevhubMcp.SCOPE)
                 }
                 assertThat(registerOrca("http://127.0.0.1:49152/callback", otherOrigin).statusCode()).isGreaterThanOrEqualTo(300)
+                // Compare against Spring's unmodified token and revoke chains on the disabled instance.
+                for (client in listOf(USER_CLIENT, DEVHUB_CLIENT)) {
+                    for (revoke in listOf(false, true)) {
+                        val baseline = refresh("invalid", client, otherOrigin, revoke = revoke)
+                        val enabled = refresh("invalid", client, revoke = revoke)
+                        assertThat(enabled.statusCode()).isEqualTo(baseline.statusCode())
+                        assertThat(enabled.body() == baseline.body()).isTrue()
+                    }
+                }
                 val reopened = browserWith(requireNotNull(browserCookies.persistent), otherOrigin)
                 for ((client, callbackUri, scope, secret) in listOf(
                     ClientFlow(USER_CLIENT, USER_CALLBACK, "openid email", USER_SECRET),
@@ -513,6 +522,176 @@ class GoogleLoginFlowTests @Autowired constructor(
         assertThat(json.readTree(response.body()).has("access_token")).isFalse()
     }
 
+    private val mcpCallback = "http://127.0.0.1:49152/callback"
+    private val mcpClient = requireNotNull(DevhubMcp.clientId(mcpCallback))
+
+    private fun mcpTokens(): tools.jackson.databind.JsonNode {
+        google.subject = "configured-admin-sub"
+        if (browserCookies.persistent == null) login(ADMIN_CLIENT, ADMIN_CALLBACK, "openid")
+        val code = requireNotNull(query(redirect(get(mcpAuthorization(mcpClient, mcpCallback))))["code"])
+        val response = token(code, mcpClient, null, mcpCallback, resource = DevhubMcp.RESOURCE)
+        assertThat(response.statusCode()).isEqualTo(200)
+        return json.readTree(response.body())
+    }
+
+    private fun refresh(
+        credential: String, client: String = mcpClient, endpoint: String = origin,
+        resource: String? = DevhubMcp.RESOURCE, extra: String = "", revoke: Boolean = false,
+    ): HttpResponse<String> {
+        val fields = if (revoke) mapOf("client_id" to client, "token" to credential, "token_type_hint" to "refresh_token")
+        else buildMap {
+            put("client_id", client)
+            put("grant_type", "refresh_token")
+            put("refresh_token", credential)
+            resource?.let { put("resource", it) }
+        }
+        val path = if (revoke) "revoke" else "token"
+        val request = HttpRequest.newBuilder(URI.create("$endpoint/oauth2/$path"))
+            .apply {
+                if (client == USER_CLIENT) {
+                    val basic = Base64.getEncoder().encodeToString("$USER_CLIENT:$USER_SECRET".toByteArray())
+                    header("Authorization", "Basic $basic")
+                }
+            }
+            .header("Content-Type", "application/x-www-form-urlencoded;charset=UTF-8")
+            .POST(HttpRequest.BodyPublishers.ofString(form(fields) + extra)).build()
+        return HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString())
+    }
+
+    @Test
+    fun `MCP resumes after 49 hours on a new instance without cookies and rotates beyond the first deadline`() {
+        val initial = mcpTokens()
+        val access = decoder().decode(initial["access_token"].asString())
+        val deadline = requireNotNull(access.issuedAt).plus(Duration.ofHours(24))
+        assertThat(access.expiresAt).isEqualTo(deadline)
+        val validator = org.springframework.security.oauth2.jwt.JwtTimestampValidator(Duration.ZERO)
+        validator.setClock(java.time.Clock.fixed(deadline.plusSeconds(1), java.time.ZoneOffset.UTC))
+        assertThat(validator.validate(access).hasErrors()).isTrue()
+        jdbc.update("DELETE FROM auth_browser_sessions")
+        jdbc.update("UPDATE auth_mcp_grants SET idle_until = idle_until - 49 * 3600")
+        val first = initial["refresh_token"].asString()
+        SpringApplicationBuilder(AuthServerApplication::class.java, FixtureConfig::class.java)
+            .profiles("local")
+            .run(
+                "--server.port=0", "--auth.issuer=$ISSUER", "--auth.api-audience=test-portfolio-api",
+                "--auth.google.client-id=fixture-client", "--auth.google.client-secret=fixture-secret",
+                "--auth.devhub-mcp.enabled=true", "--auth.google.admin-subject=configured-admin-sub",
+                "--spring.datasource.url=${oracle.jdbcUrl}", "--spring.datasource.username=${oracle.username}",
+                "--spring.datasource.password=${oracle.password}",
+            ).use { restarted ->
+                val server = requireNotNull((restarted as ServletWebServerApplicationContext).webServer)
+                val endpoint = "http://127.0.0.1:${server.port}"
+                val response = refresh(first, endpoint = endpoint)
+                assertThat(response.statusCode()).isEqualTo(200)
+                assertThat(response.headers().firstValue("Cache-Control")).hasValue("no-store")
+                val tokens = json.readTree(response.body())
+                assertThat(tokens["expires_in"].asInt()).isEqualTo(86400)
+                assertThat(tokens["token_type"].asString()).isEqualTo("Bearer")
+                assertThat(tokens["scope"].asString()).isEqualTo(DevhubMcp.SCOPE)
+                val renewed = decoder(endpoint).decode(tokens["access_token"].asString())
+                assertThat(renewed.subject).isEqualTo(access.subject)
+                assertThat(renewed.audience).containsExactly(DevhubMcp.RESOURCE)
+                assertThat(renewed.claims["scope"]).isEqualTo(DevhubMcp.SCOPE)
+                assertThat(renewed.getClaimAsStringList("roles")).containsExactly("ADMIN")
+                assertThat(Duration.between(renewed.issuedAt, renewed.expiresAt)).isEqualTo(Duration.ofHours(24))
+                val next = tokens["refresh_token"].asString()
+                assertThat(first != next).isTrue()
+                // Simulate losing the response at Orca's timeout and retrying on a different server.
+                jdbc.update("UPDATE auth_mcp_grants SET retry_until = retry_until - 15")
+                fun deadlines() = jdbc.queryForMap("SELECT idle_until, retry_until FROM auth_mcp_grants")
+                val before = deadlines()
+                val retryResponse = refresh(first)
+                assertThat(retryResponse.statusCode()).isEqualTo(200)
+                val retry = json.readTree(retryResponse.body())
+                assertThat(retry["refresh_token"].asString() == next).isTrue()
+                assertThat(retry["access_token"] == tokens["access_token"]).isTrue()
+                assertThat(retry["expires_in"].asInt()).isBetween(86371, 86385)
+                assertThat(deadlines()).isEqualTo(before)
+                jdbc.update("UPDATE auth_mcp_grants SET idle_until = idle_until - 29 * 86400")
+                val again = refresh(next, extra = "&scope=devhub%3Adrafts%3Aread")
+                assertThat(again.statusCode()).isEqualTo(200)
+                val latest = json.readTree(again.body())["refresh_token"].asString()
+                assertThat(refresh(first).statusCode()).isEqualTo(400)
+                assertThat(refresh(latest).statusCode()).isEqualTo(400)
+            }
+    }
+
+    @Test
+    fun `MCP refresh rejects client and parameter changes and revokes expired or unauthorized grants`() {
+        val first = mcpTokens()["refresh_token"].asString()
+        for (response in listOf(
+            refresh(first, client = "devhub-mcp-orca-49153"),
+            refresh(first, resource = null), refresh(first, resource = "$DEVHUB_ORIGIN/"),
+            refresh(first, extra = "&resource=${DevhubMcp.RESOURCE}"), refresh(first, extra = "&scope=openid"),
+            refresh(first, extra = "&client_id=$mcpClient"), refresh(first, extra = "&client_secret=invalid"),
+        )) assertThat(response.statusCode()).isIn(400, 401)
+        val revoked = refresh(first, revoke = true)
+        assertThat(revoked.statusCode()).isEqualTo(200)
+        assertThat(revoked.body()).isEmpty()
+        assertThat(revoked.headers().firstValue("Content-Type")).isEmpty()
+        assertThat(refresh(first).statusCode()).isEqualTo(400)
+        val expired = mcpTokens()["refresh_token"].asString()
+        jdbc.update("UPDATE auth_mcp_grants SET idle_until = idle_until - 30 * 86400")
+        assertThat(refresh(expired).statusCode()).isEqualTo(400)
+        val removed = mcpTokens()["refresh_token"].asString()
+        jdbc.update("DELETE FROM auth_user_roles WHERE role_id = (SELECT id FROM auth_roles WHERE name = 'ADMIN')")
+        assertThat(refresh(removed).statusCode()).isEqualTo(400)
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM auth_mcp_tokens", Int::class.java)).isZero()
+    }
+
+    @Test
+    fun `a late retry or loss of admin during retry invalidates the successor`() {
+        val first = mcpTokens()["refresh_token"].asString()
+        val next = json.readTree(refresh(first).body())["refresh_token"].asString()
+        jdbc.update("UPDATE auth_mcp_grants SET retry_until = retry_until - 30")
+        assertThat(refresh(first).statusCode()).isEqualTo(400)
+        assertThat(refresh(next).statusCode()).isEqualTo(400)
+
+        val current = mcpTokens()["refresh_token"].asString()
+        val rotated = json.readTree(refresh(current).body())["refresh_token"].asString()
+        jdbc.update("DELETE FROM auth_user_roles WHERE role_id = (SELECT id FROM auth_roles WHERE name = 'ADMIN')")
+        assertThat(refresh(current).statusCode()).isEqualTo(400)
+        assertThat(refresh(rotated).statusCode()).isEqualTo(400)
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM auth_mcp_tokens", Int::class.java)).isZero()
+    }
+
+    @Test
+    fun `concurrent MCP requests receive one identical usable successor`() {
+        val first = mcpTokens()["refresh_token"].asString()
+        val start = CountDownLatch(1)
+        val pool = Executors.newFixedThreadPool(2)
+        try {
+            val requests = List(2) { pool.submit<HttpResponse<String>> { start.await(); refresh(first) } }
+            start.countDown()
+            val results = requests.map { it.get(10, TimeUnit.SECONDS) }
+            assertThat(results.map { it.statusCode() }).containsExactly(200, 200)
+            val pairs = results.map { json.readTree(it.body()) }
+            for (key in listOf("access_token", "refresh_token")) {
+                assertThat(pairs.first()[key] == pairs.last()[key]).isTrue()
+            }
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM auth_mcp_tokens", Int::class.java)).isEqualTo(2)
+            assertThat(refresh(pairs.first()["refresh_token"].asString()).statusCode()).isEqualTo(200)
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `code-only MCP registration cannot acquire refresh credentials`() {
+        val grants = listOf("authorization_code")
+        val registration = json.readTree(registerOrca(mcpCallback, grants = grants).body())
+        val client = registration["client_id"].asString()
+        assertThat(client).isNotEqualTo(mcpClient)
+        assertThat(registration["grant_types"].map { it.asString() }).isEqualTo(grants)
+        google.subject = "configured-admin-sub"
+        login(ADMIN_CLIENT, ADMIN_CALLBACK, "openid")
+        val code = requireNotNull(query(redirect(get(mcpAuthorization(client, mcpCallback))))["code"])
+        val result = token(code, client, null, mcpCallback, resource = DevhubMcp.RESOURCE)
+        assertThat(result.statusCode()).isEqualTo(200)
+        assertThat(json.readTree(result.body()).has("refresh_token")).isFalse()
+        assertThat(registerOrca(mcpCallback, grants = listOf("refresh_token")).statusCode()).isEqualTo(400)
+    }
+
     @Test
     fun `Orca registers its bound loopback callback and exchanges an SSO code for a narrow MCP token`() {
         val listener = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
@@ -526,6 +705,9 @@ class GoogleLoginFlowTests @Autowired constructor(
             val callback = "http://127.0.0.1:${listener.address.port}/callback"
             for (path in listOf("oauth-authorization-server", "openid-configuration")) {
                 val discovery = json.readTree(get(URI.create("$origin/.well-known/$path")).body())
+                assertThat(discovery["revocation_endpoint"].asString()).isEqualTo("$ISSUER/oauth2/revoke")
+                assertThat(discovery["revocation_endpoint_auth_methods_supported"].map { it.asString() }).contains("none")
+                assertThat(discovery["grant_types_supported"].map { it.asString() }).contains("refresh_token")
                 assertThat(discovery["issuer"].asString()).isEqualTo(ISSUER)
                 assertThat(discovery["registration_endpoint"].asString()).isEqualTo("$ISSUER${DevhubMcp.REGISTRATION_PATH}")
                 assertThat(discovery["code_challenge_methods_supported"].map { it.asString() }).containsExactly("S256")
@@ -538,7 +720,7 @@ class GoogleLoginFlowTests @Autowired constructor(
             assertThat(registeredRoles()).isEmpty()
             val client = json.readTree(registration.body())
             assertThat(client["redirect_uris"].map { it.asString() }).containsExactly(callback)
-            assertThat(client["grant_types"].map { it.asString() }).containsExactly("authorization_code")
+            assertThat(client["grant_types"].map { it.asString() }).containsExactly("authorization_code", "refresh_token")
             assertThat(client["token_endpoint_auth_method"].asString()).isEqualTo("none")
             assertThat(client["scope"].asString()).isEqualTo(DevhubMcp.SCOPE)
             assertThat(client.has("client_secret")).isFalse()
@@ -556,11 +738,11 @@ class GoogleLoginFlowTests @Autowired constructor(
             val exchange = token(requireNotNull(parameters["code"]), client["client_id"].asString(), null, callback, resource = DevhubMcp.RESOURCE)
             assertThat(exchange.statusCode()).isEqualTo(200)
             val tokens = json.readTree(exchange.body())
-            assertThat(tokens["expires_in"].asInt()).isBetween(1, 300)
+            assertThat(tokens["expires_in"].asInt()).isBetween(86399, 86400)
             assertThat(tokens.has("id_token")).isFalse()
-            assertThat(tokens.has("refresh_token")).isFalse()
+            assertThat(tokens.has("refresh_token")).isTrue()
             val access = decoder().decode(tokens["access_token"].asString())
-            assertThat(Duration.between(access.issuedAt, access.expiresAt)).isEqualTo(Duration.ofMinutes(5))
+            assertThat(Duration.between(access.issuedAt, access.expiresAt)).isEqualTo(Duration.ofHours(24))
             assertThat(access.subject).isEqualTo("google:configured-admin-sub")
             assertThat(access.audience).containsExactly(DevhubMcp.RESOURCE)
             assertThat(access.claims["scope"]).isEqualTo(DevhubMcp.SCOPE)
@@ -812,11 +994,14 @@ class GoogleLoginFlowTests @Autowired constructor(
         return URI.create("$origin/oauth2/authorize?${form(fields)}")
     }
 
-    private fun registerOrca(callback: String, registrationOrigin: String = origin): HttpResponse<String> {
+    private fun registerOrca(
+        callback: String, registrationOrigin: String = origin,
+        grants: List<String> = listOf("authorization_code", "refresh_token"),
+    ): HttpResponse<String> {
         val metadata = mapOf(
             "client_name" to "Orca",
             "redirect_uris" to listOf(callback),
-            "grant_types" to listOf("authorization_code", "refresh_token"),
+            "grant_types" to grants,
             "response_types" to listOf("code"),
             "token_endpoint_auth_method" to "none",
             "scope" to DevhubMcp.SCOPE,
