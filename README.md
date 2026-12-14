@@ -120,30 +120,41 @@ DevHub는 운영 기본값이 비활성입니다. `AUTH_DEVHUB_ENABLED=true`로 
 활성화하려면 기존 `AUTH_ADMIN_GOOGLE_SUB`가 설정되어 있어야 합니다.
 Orca는 로그인 시 자신이 연 `http://127.0.0.1:<port>/callback` 하나를 동적으로 등록합니다.
 등록 결과의 공개 클라이언트는 해당 콜백과 Authorization Code + PKCE(S256)를 사용합니다.
-콜백과 요청한 grant 유형이 같으면 같은 클라이언트 ID를 반환합니다. [Orca MCP 공식 문서](https://orca.dev/docs/agents/mcp-servers)
+콜백, grant 유형과 등록 범위가 같으면 같은 클라이언트 ID를 반환합니다. [Orca MCP 공식 문서](https://orca.dev/docs/agents/mcp-servers)
 
 기존 Google 로그인과 중앙 브라우저 세션을 사용합니다. 발급자는 인가 요청과 코드
 교환에서 `resource=https://devhub-api.youngwon.me/mcp`를 확인하고, 설정된 Google
 사용자가 현재 DB에서 `ADMIN`을 보유할 때만 토큰을 발급합니다. 토큰의 `aud`는 이
-리소스 URL 하나이며 `scope`는 문자열 `devhub:drafts:read`, `roles`는 `["ADMIN"]`,
+리소스 URL 하나이며 `scope`는 공백으로 구분한 권한 문자열, `roles`는 `["ADMIN"]`,
 `sub`는 `google:<Google sub>`입니다. MCP 액세스 토큰은 24시간 동안 유효합니다.
+
+Orca 1.4.309는 초기 401의 `WWW-Authenticate`에 있는 `scope`를 우선하고, 없으면
+보호 리소스 메타데이터의 `scopes_supported`를 공백으로 연결해 등록과 인가에 사용합니다.
+두 곳에 `devhub:drafts:read`(조회), `devhub:drafts:write`(작성·수정),
+`devhub:drafts:publish`(공개)를 광고합니다. 순서는 무관합니다. 등록 시 범위를 생략하거나
+기존 ID를 사용하면 읽기만 허용합니다. 기존 연결은 자동으로 확대되지 않습니다.
+쓰기나 공개를 사용하려면 Orca에서 다시 연결한 후 `/oauth2/devhub-consent`에서 대상과
+요청 권한을 확인하고 허용하세요. 포트와 앱 이름만으로 요청 앱의 신원을 보증할 수 없으므로
+직접 연결을 시작했을 때만 승인하세요. 같은 포트를 재사용해도 새 연결마다 승인을 받습니다.
 
 0.0.9에서 연결했다면 배포 후 Orca의 DevHub MCP에서 한 번 로그아웃한 뒤 개인 관리자
 계정으로 다시 로그인하세요. 이전 연결에는 갱신 자격이 없습니다. 유효한 중앙 세션은
 재사용됩니다. Orca는 DCR에서 `authorization_code`와 `refresh_token`을 함께 등록합니다.
 `authorization_code`만 요청하면 별도 ID를 반환하고 갱신 토큰을 발급하지 않습니다.
-공개 클라이언트 ID는 포트로 복원하므로 서버 재시작이나 등록 시점에 따른 만료가 없습니다.
+공개 클라이언트 ID는 포트와 등록 조건으로 복원하므로 서버 재시작이나 등록 시점에 따른 만료가 없습니다.
 
 Orca 1.4.309는 저장된 발급 시각과 `expires_in`을 기준으로 만료 60초 전부터 다음 사용 시
 자동 갱신하며, 401을 받은 경우에도 갱신을 시도합니다. `POST /oauth2/token`에 폼으로
 `grant_type=refresh_token`, `client_id`, `refresh_token`, 기존 `resource`를 보냅니다.
-`scope`는 생략하거나 기존 읽기 값만 허용합니다. 응답의 `access_token`, `token_type`,
+`scope`를 생략하면 최초 승인 범위를 사용합니다. 일부만 요청하면 해당 액세스 토큰에만
+축소 범위를 적용하고, 동일한 갱신 토큰의 재시도에는 같은 범위만 허용합니다. 응답의 `access_token`, `token_type`,
 `expires_in=86400`, `scope`, 새 `refresh_token`을 저장합니다. 24시간이 지난 뒤 Orca를
 다시 열고 초안 조회 시 브라우저 없이 토큰 요청과 MCP 호출이 모두 200인지 확인합니다.
 요청 본문, 인증 헤더와 초안 내용은 기록하지 않습니다.
 
 갱신 기한은 최초 발급 또는 마지막 성공 갱신부터 30일입니다. 기존 Oracle의 Flyway V3가
-발급 단위와 토큰 SHA-256 해시를 저장합니다. 갱신마다 현재 지정 관리자와 DB 역할을 확인하고
+발급 단위와 토큰 SHA-256 해시를 저장합니다. V4는 승인 범위와 재시도 범위를 추가하며
+기존 행과 이전 서버가 삽입하는 행은 읽기 전용으로 유지합니다. 갱신마다 현재 지정 관리자와 DB 역할을 확인하고
 행 잠금 안에서 토큰을 교체합니다. Orca의 15초 타임아웃과 동시 요청에 대비해 회전 후
 30초 동안 직전 토큰으로 재시도하면 최초 응답의 두 토큰을 그대로 돌려줍니다. `expires_in`은
 남은 시간으로 줄고 재시도 기한과 갱신 기한은 바뀌지 않습니다. 이때도 클라이언트, 리소스,
@@ -159,9 +170,9 @@ MCP 연결 해제는 독립적입니다. 폐기나 역할 회수 전 발급한 J
 
 운영 게이트웨이는 MCP의 `401` 응답에서 보호 리소스 메타데이터 URL
 `https://devhub-api.youngwon.me/.well-known/oauth-protected-resource/mcp`를 알려주고,
-메타데이터는 발급자 `https://auth.youngwon.me`, MCP 리소스와 읽기 scope를 광고해야 합니다.
-게이트웨이와 DevHub API는 발급자의 서명, 만료, MCP audience, 읽기 scope와 지정 관리자
-계약을 적용합니다. 배포에는 발급자의 discovery, 등록, 인가, 토큰, 폐기 및 JWKS 경로 공개가
+메타데이터는 발급자 `https://auth.youngwon.me`, MCP 리소스와 위 세 scope를 광고해야 합니다.
+게이트웨이와 DevHub API는 발급자의 서명, 만료, MCP audience, 도구별 scope와 지정 관리자
+계약을 적용합니다. 배포에는 발급자의 discovery, 등록, 인가, 승인, 토큰, 폐기 및 JWKS 경로 공개가
 필요합니다.
 
 </details>

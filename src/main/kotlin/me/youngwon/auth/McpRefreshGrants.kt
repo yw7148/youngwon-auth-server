@@ -22,48 +22,53 @@ class McpRefreshGrants(
     private val retrySeconds = 30L
 
     @Transactional
-    fun issue(client: String): String {
+    fun issue(client: String, scopes: Set<String>): String {
         val id = randomBytes(16)
         val token = newToken()
         check(jdbc.update(
-            """INSERT INTO auth_mcp_grants (grant_id, user_id, client_id, current_hash, idle_until)
-               SELECT ?, id, ?, ?, ? FROM auth_users WHERE google_sub = ?""",
-            id, client, hash(token), Instant.now().plus(DevhubMcp.refreshLifetime).epochSecond, properties.adminGoogleSubject,
+            """INSERT INTO auth_mcp_grants (grant_id, user_id, client_id, current_hash, idle_until, approved_scope)
+               SELECT ?, id, ?, ?, ?, ? FROM auth_users WHERE google_sub = ?""",
+            id, client, hash(token), Instant.now().plus(DevhubMcp.refreshLifetime).epochSecond,
+            DevhubMcp.format(scopes), properties.adminGoogleSubject,
         ) == 1)
         remember(id, token)
         return token
     }
 
     @Transactional
-    fun rotate(client: String, token: String, sign: (String, Instant) -> String): Map<String, Any>? {
+    fun rotate(client: String, token: String, requested: Set<String>?, sign: (String, Instant, String) -> String): Map<String, Any>? {
         val digest = hash(token)
         val id = lock(client, digest) ?: return null
         // Read after acquiring the family lock so a waiting contender sees the committed rotation.
         val now = Instant.now()
         val grant = jdbc.query(
-            """SELECT u.google_sub, g.current_hash, g.previous_hash, g.retry_until, g.sealed_response
+            """SELECT u.google_sub, g.current_hash, g.previous_hash, g.retry_until, g.sealed_response, g.approved_scope, g.retry_scope
                FROM auth_mcp_grants g JOIN auth_users u ON u.id = g.user_id
                WHERE g.grant_id = ? AND g.idle_until > ?""",
-            { rs, _ -> Grant(rs.getString(1), rs.getBytes(2), rs.getBytes(3), rs.getLong(4), rs.getBytes(5)) },
+            { rs, _ -> Grant(rs.getString(1), rs.getBytes(2), rs.getBytes(3), rs.getLong(4), rs.getBytes(5), rs.getString(6), rs.getString(7)) },
             id, now.epochSecond,
         ).singleOrNull()
         if (grant == null || grant.subject != properties.adminGoogleSubject || "ADMIN" !in users.rolesFor(grant.subject)) {
             delete(id)
             return null
         }
+        val approved = requireNotNull(DevhubMcp.parse(grant.approved))
+        if (requested != null && !approved.containsAll(requested)) throw InvalidRefreshScope()
+        val scope = DevhubMcp.format(requested ?: approved)
         if (!MessageDigest.isEqual(grant.current, digest)) {
             val remaining = grant.retryUntil - now.epochSecond
             if (remaining in 1..retrySeconds && MessageDigest.isEqual(grant.previous, digest)) {
+                if (grant.retryScope != scope) throw InvalidRefreshScope()
                 val sealed = requireNotNull(grant.sealed)
                 val cipher = cipher(Cipher.DECRYPT_MODE, token, sealed.copyOfRange(0, 12), id)
                 val pair = cipher.doFinal(sealed, 12, sealed.size - 12).decodeToString()
-                return response(pair.substringBefore(':'), pair.substringAfter(':'), retrySeconds - remaining)
+                return response(pair.substringBefore(':'), pair.substringAfter(':'), retrySeconds - remaining, scope)
             }
             // Return normally to commit revocation for older tokens or late retries.
             delete(id)
             return null
         }
-        val access = sign(grant.subject, now)
+        val access = sign(grant.subject, now, scope)
         val next = newToken()
         // Only the immediate predecessor can decrypt this response. The DB holds no bearer or key.
         val nonce = randomBytes(12)
@@ -71,14 +76,17 @@ class McpRefreshGrants(
         remember(id, next)
         jdbc.update(
             """UPDATE auth_mcp_grants SET previous_hash = current_hash, current_hash = ?, idle_until = ?,
-               retry_until = ?, sealed_response = ? WHERE grant_id = ?""",
-            hash(next), now.plus(DevhubMcp.refreshLifetime).epochSecond, now.epochSecond + retrySeconds, sealed, id,
+               retry_until = ?, sealed_response = ?, retry_scope = ? WHERE grant_id = ?""",
+            hash(next), now.plus(DevhubMcp.refreshLifetime).epochSecond, now.epochSecond + retrySeconds, sealed, scope, id,
         )
-        return response(access, next, 0)
+        return response(access, next, 0, scope)
     }
+
+    class InvalidRefreshScope : RuntimeException()
 
     private class Grant(
         val subject: String, val current: ByteArray, val previous: ByteArray?, val retryUntil: Long, val sealed: ByteArray?,
+        val approved: String, val retryScope: String,
     )
 
     private fun cipher(mode: Int, token: String, nonce: ByteArray, id: ByteArray): Cipher =
@@ -87,9 +95,9 @@ class McpRefreshGrants(
             updateAAD(id)
         }
 
-    private fun response(access: String, next: String, elapsed: Long) = mapOf(
+    private fun response(access: String, next: String, elapsed: Long, scope: String) = mapOf(
         "access_token" to access, "token_type" to "Bearer", "expires_in" to DevhubMcp.accessLifetime.seconds - elapsed,
-        "refresh_token" to next, "scope" to DevhubMcp.SCOPE,
+        "refresh_token" to next, "scope" to scope,
     )
 
     @Transactional

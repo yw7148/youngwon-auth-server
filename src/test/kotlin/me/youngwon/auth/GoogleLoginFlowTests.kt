@@ -558,6 +558,136 @@ class GoogleLoginFlowTests @Autowired constructor(
         return HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString())
     }
 
+    private fun decide(page: URI, client: String, scopes: Set<String>): HttpResponse<String> {
+        val body = form(mapOf("client_id" to client, "state" to query(page).getValue("state"))) +
+            scopes.joinToString("") { "&" + form(mapOf("scope" to it)) }
+        val request = HttpRequest.newBuilder(URI.create("$origin/oauth2/authorize"))
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .POST(HttpRequest.BodyPublishers.ofString(body)).build()
+        return http.send(request, HttpResponse.BodyHandlers.ofString())
+    }
+
+    @Test
+    fun `Orca consent isolates old and new connections across retries and 49 hours idle`() {
+        val old = mcpTokens()["refresh_token"].asString()
+        val scopes = DevhubMcp.scopes
+        val scope = scopes.reversed().joinToString(" ")
+        val registration = json.readTree(registerOrca(mcpCallback, scope = scope).body())
+        val client = registration["client_id"].asString()
+        assertThat(client).isNotEqualTo(mcpClient)
+        assertThat(registration["scope"].asString().split(" ")).containsExactlyInAnyOrderElementsOf(scopes)
+        val fields = mapOf("scope" to scope)
+        assertThat(query(redirect(get(mcpAuthorization(mcpClient, mcpCallback, fields))))["error"]).isEqualTo("invalid_scope")
+        fun consent() = redirect(get(mcpAuthorization(client, mcpCallback, fields))).also {
+            assertThat(it.path).isEqualTo(McpConsent.PATH)
+            assertThat(query(it)).doesNotContainKey("code")
+            val page = get(it)
+            assertThat(page.statusCode()).isEqualTo(200)
+            assertThat(page.body()).contains(mcpCallback, DevhubMcp.RESOURCE, "조회", "작성", "선택한 버전 공개", "허용", "취소")
+        }
+        val cancelled = consent()
+        assertThat(query(redirect(decide(cancelled, client, emptySet())))["error"]).isEqualTo("access_denied")
+        assertThat(decide(cancelled, client, scopes).statusCode()).isEqualTo(400)
+        val page = consent()
+        val code = query(redirect(decide(page, client, scopes))).getValue("code")
+        val tokens = json.readTree(token(code, client, null, mcpCallback, resource = DevhubMcp.RESOURCE).body())
+        fun checkScope(result: tools.jackson.databind.JsonNode, expected: Set<String>) {
+            assertThat(result["scope"].asString().split(" ")).containsExactlyInAnyOrderElementsOf(expected)
+            val jwt = decoder().decode(result["access_token"].asString())
+            assertThat(jwt.getClaimAsString("scope").split(" ")).containsExactlyInAnyOrderElementsOf(expected)
+        }
+        checkScope(tokens, scopes)
+        consent() // Reusing a port must never reuse approval.
+        val current = tokens["refresh_token"].asString()
+        jdbc.update("UPDATE auth_mcp_grants SET idle_until = idle_until - 49 * 3600")
+        jdbc.update("DELETE FROM auth_browser_sessions")
+        val extra = "&" + form(fields)
+        assertThat(refresh(old, client).statusCode()).isEqualTo(400)
+        assertThat(json.readTree(refresh(old, extra = extra).body())["error"].asString()).isEqualTo("invalid_scope")
+        checkScope(json.readTree(refresh(old).body()), setOf(DevhubMcp.SCOPE))
+        val renewed = json.readTree(refresh(current, client).body())
+        checkScope(renewed, scopes)
+        val retry = json.readTree(refresh(current, client, extra = extra).body())
+        checkScope(retry, scopes)
+        assertThat(retry["refresh_token"] == renewed["refresh_token"]).isTrue()
+        val next = renewed["refresh_token"].asString()
+        val narrow = json.readTree(refresh(next, client, extra = "&scope=devhub:drafts:read").body())
+        checkScope(narrow, setOf(DevhubMcp.SCOPE))
+        assertThat(refresh(next, client).statusCode()).isEqualTo(400)
+        val last = narrow["refresh_token"].asString()
+        assertThat(refresh(last, client, revoke = true).statusCode()).isEqualTo(200)
+        assertThat(refresh(last, client).statusCode()).isEqualTo(400)
+    }
+
+    @Test
+    fun `legacy DCR and V3 inserts remain read only while a broader client can request less`() {
+        val legacy = json.readTree(registerOrca(mcpCallback, scope = null).body())
+        assertThat(legacy["client_id"].asString()).isEqualTo(mcpClient)
+        assertThat(legacy["scope"].asString()).isEqualTo(DevhubMcp.SCOPE)
+        assertThat(registerOrca(mcpCallback, scope = "openid").statusCode()).isEqualTo(400)
+        mcpTokens()
+        val old = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32) { it.toByte() })
+        val digest = MessageDigest.getInstance("SHA-256").digest(old.toByteArray())
+        jdbc.update(
+            """INSERT INTO auth_mcp_grants (grant_id, user_id, client_id, current_hash, idle_until)
+               SELECT SYS_GUID(), user_id, client_id, ?, idle_until FROM auth_mcp_grants""", digest,
+        )
+        jdbc.update(
+            """INSERT INTO auth_mcp_tokens (token_hash, grant_id)
+               SELECT current_hash, grant_id FROM auth_mcp_grants WHERE current_hash = ?""", digest,
+        )
+        assertThat(refresh(old, extra = "&scope=devhub:drafts:write").statusCode()).isEqualTo(400)
+        assertThat(json.readTree(refresh(old).body())["scope"].asString()).isEqualTo(DevhubMcp.SCOPE)
+
+        val all = DevhubMcp.format(DevhubMcp.scopes)
+        val client = json.readTree(registerOrca(mcpCallback, scope = all).body())["client_id"].asString()
+        val subset = setOf(DevhubMcp.SCOPE, DevhubMcp.WRITE)
+        val request = mcpAuthorization(client, mcpCallback, mapOf("scope" to DevhubMcp.format(subset)))
+        val page = redirect(get(request))
+        val html = get(page).body()
+        assertThat(html.contains("비공개 초안 작성 및 수정") && html.contains(DevhubMcp.WRITE)).isTrue()
+        assertThat(html.contains("선택한 버전 공개") || html.contains(DevhubMcp.PUBLISH)).isFalse()
+        val code = query(redirect(decide(page, client, subset))).getValue("code")
+        val tokens = json.readTree(token(code, client, null, mcpCallback, resource = DevhubMcp.RESOURCE).body())
+        val credential = tokens["refresh_token"].asString()
+        assertThat(refresh(credential, client, extra = "&scope=devhub:drafts:publish").statusCode()).isEqualTo(400)
+        assertThat(json.readTree(refresh(credential, client).body())["scope"].asString()).isEqualTo(DevhubMcp.format(subset))
+        val readCode = query(redirect(get(mcpAuthorization(client, mcpCallback)))).getValue("code")
+        val read = json.readTree(token(readCode, client, null, mcpCallback, resource = DevhubMcp.RESOURCE).body())
+        assertThat(read["scope"].asString()).isEqualTo(DevhubMcp.SCOPE)
+    }
+
+    @Test
+    fun `consent cannot survive a new browser session for the same admin`() {
+        google.subject = "configured-admin-sub"
+        login(ADMIN_CLIENT, ADMIN_CALLBACK, "openid")
+        val scope = DevhubMcp.format(DevhubMcp.scopes)
+        val client = json.readTree(registerOrca(mcpCallback, scope = scope).body())["client_id"].asString()
+        val request = mcpAuthorization(client, mcpCallback, mapOf("scope" to scope))
+        val stale = redirect(get(request))
+        assertThat(get(stale).statusCode()).isEqualTo(200)
+        jdbc.update("DELETE FROM auth_browser_sessions")
+        login(ADMIN_CLIENT, ADMIN_CALLBACK, "openid")
+        assertThat(get(stale).statusCode()).isEqualTo(400)
+        val denied = query(redirect(decide(stale, client, DevhubMcp.scopes)))
+        assertThat(denied).containsEntry("error", "access_denied").doesNotContainKey("code")
+        val fresh = redirect(get(request))
+        assertThat(get(fresh).statusCode()).isEqualTo(200)
+        val code = query(redirect(decide(fresh, client, DevhubMcp.scopes))).getValue("code")
+        assertThat(token(code, client, null, mcpCallback, resource = DevhubMcp.RESOURCE).statusCode()).isEqualTo(200)
+    }
+
+    @Test
+    fun `ordinary users and unrelated admins cannot open elevated MCP consent`() {
+        val scope = DevhubMcp.format(DevhubMcp.scopes)
+        val client = json.readTree(registerOrca(mcpCallback, scope = scope).body())["client_id"].asString()
+        val request = mcpAuthorization(client, mcpCallback, mapOf("scope" to scope))
+        login(USER_CLIENT, USER_CALLBACK, "openid email")
+        assertThat(query(redirect(get(request)))["error"]).isEqualTo("access_denied")
+        grantAdmin()
+        assertThat(query(redirect(get(request)))["error"]).isEqualTo("access_denied")
+    }
+
     @Test
     fun `MCP resumes after 49 hours on a new instance without cookies and rotates beyond the first deadline`() {
         val initial = mcpTokens()
@@ -712,7 +842,7 @@ class GoogleLoginFlowTests @Autowired constructor(
                 assertThat(discovery["registration_endpoint"].asString()).isEqualTo("$ISSUER${DevhubMcp.REGISTRATION_PATH}")
                 assertThat(discovery["code_challenge_methods_supported"].map { it.asString() }).containsExactly("S256")
                 assertThat(discovery["token_endpoint_auth_methods_supported"].map { it.asString() }).contains("none")
-                assertThat(discovery["scopes_supported"].map { it.asString() }).contains(DevhubMcp.SCOPE).doesNotContain("offline_access")
+                assertThat(discovery["scopes_supported"].map { it.asString() }).containsAll(DevhubMcp.scopes).doesNotContain("offline_access")
             }
             val registration = registerOrca(callback)
             assertThat(registration.statusCode()).isEqualTo(201)
@@ -997,6 +1127,7 @@ class GoogleLoginFlowTests @Autowired constructor(
     private fun registerOrca(
         callback: String, registrationOrigin: String = origin,
         grants: List<String> = listOf("authorization_code", "refresh_token"),
+        scope: String? = DevhubMcp.SCOPE,
     ): HttpResponse<String> {
         val metadata = mapOf(
             "client_name" to "Orca",
@@ -1004,8 +1135,8 @@ class GoogleLoginFlowTests @Autowired constructor(
             "grant_types" to grants,
             "response_types" to listOf("code"),
             "token_endpoint_auth_method" to "none",
-            "scope" to DevhubMcp.SCOPE,
-        )
+            "scope" to scope,
+        ).filterValues { it != null }
         val request = HttpRequest.newBuilder(URI.create("$registrationOrigin${DevhubMcp.REGISTRATION_PATH}"))
             .header("Content-Type", "application/json")
             .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(metadata))).build()
@@ -1146,6 +1277,7 @@ class GoogleLoginFlowTests @Autowired constructor(
         @Container
         @JvmStatic
         val oracle = OracleContainer(DockerImageName.parse("gvenzl/oracle-free:slim-faststart"))
+            .withStartupTimeout(Duration.ofMinutes(4))
 
         @JvmStatic
         @DynamicPropertySource

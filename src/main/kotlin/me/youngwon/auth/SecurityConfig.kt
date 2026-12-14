@@ -34,6 +34,7 @@ import org.springframework.security.oauth2.core.oidc.OidcScopes
 import org.springframework.security.oauth2.core.oidc.endpoint.OidcParameterNames
 import org.springframework.security.oauth2.core.oidc.user.OidcUser
 import org.springframework.security.oauth2.jwt.JwtDecoder
+import org.springframework.security.oauth2.server.authorization.InMemoryOAuth2AuthorizationService
 import org.springframework.security.oauth2.server.authorization.OAuth2TokenType
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AccessTokenAuthenticationToken
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeAuthenticationToken
@@ -43,6 +44,8 @@ import org.springframework.security.oauth2.server.authorization.authentication.O
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeRequestAuthenticationToken
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeRequestAuthenticationValidator.DEFAULT_REDIRECT_URI_VALIDATOR
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeRequestAuthenticationValidator.DEFAULT_SCOPE_VALIDATOR
+import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationConsentAuthenticationProvider
+import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationConsentAuthenticationToken
 import org.springframework.security.oauth2.server.authorization.client.InMemoryRegisteredClientRepository
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClient
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClientRepository
@@ -83,6 +86,9 @@ class SecurityConfig(
     } else null
 
     @Bean
+    fun authorizationService() = InMemoryOAuth2AuthorizationService()
+
+    @Bean
     @Order(1)
     fun authorizationServerChain(
         http: HttpSecurity, jwkSource: JWKSource<SecurityContext>, grants: McpRefreshGrants, json: JsonMapper,
@@ -90,12 +96,13 @@ class SecurityConfig(
         http.oauth2AuthorizationServer { authorizationServer ->
             http.securityMatcher(authorizationServer.endpointsMatcher)
             if (properties.devhubMcpEnabled) {
+                authorizationServer.authorizationConsentService(ConnectionConsent)
                 val handler = OAuth2AccessTokenResponseAuthenticationSuccessHandler()
                 handler.setAccessTokenResponseCustomizer { context ->
                     val result = context.getAuthentication<OAuth2AccessTokenAuthenticationToken>()
                     val client = result.registeredClient.clientId
                     if (isMcpClient(client) && AuthorizationGrantType.REFRESH_TOKEN in result.registeredClient.authorizationGrantTypes) {
-                        context.accessTokenResponse.refreshToken(grants.issue(client))
+                        context.accessTokenResponse.refreshToken(grants.issue(client, result.accessToken.scopes))
                     }
                 }
                 authorizationServer.tokenEndpoint { it.accessTokenResponseHandler(handler) }
@@ -118,7 +125,7 @@ class SecurityConfig(
                     endpoint.providerConfigurationCustomizer { metadata ->
                         metadata.tokenEndpointAuthenticationMethods(::addPublicClientAuthentication)
                         mcpRegistrationEndpoint?.let {
-                            metadata.clientRegistrationEndpoint(it).scope(DevhubMcp.SCOPE)
+                            metadata.clientRegistrationEndpoint(it).scopes { scopes -> scopes.addAll(DevhubMcp.scopes) }
                             metadata.tokenRevocationEndpointAuthenticationMethods(::addPublicClientAuthentication)
                         }
                     }
@@ -128,15 +135,34 @@ class SecurityConfig(
                 endpoint.authorizationServerMetadataCustomizer { metadata ->
                     metadata.tokenEndpointAuthenticationMethods(::addPublicClientAuthentication)
                     mcpRegistrationEndpoint?.let {
-                        metadata.clientRegistrationEndpoint(it).scope(DevhubMcp.SCOPE)
+                        metadata.clientRegistrationEndpoint(it).scopes { scopes -> scopes.addAll(DevhubMcp.scopes) }
                         metadata.tokenRevocationEndpointAuthenticationMethods(::addPublicClientAuthentication)
                     }
                 }
             }
             authorizationServer.authorizationEndpoint { endpoint ->
+                if (properties.devhubMcpEnabled) endpoint.consentPage(McpConsent.PATH)
                 endpoint.authorizationRequestConverter(prompts::convert)
                 endpoint.authenticationProviders { providers ->
+                    providers.filterIsInstance<OAuth2AuthorizationConsentAuthenticationProvider>().forEach { provider ->
+                        provider.setAuthorizationConsentCustomizer { context ->
+                            val client = context.registeredClient.clientId
+                            if (!isMcpClient(client)) return@setAuthorizationConsentCustomizer
+                            val consent = context.getAuthentication<OAuth2AuthorizationConsentAuthenticationToken>()
+                            val principal = consent.principal as Authentication
+                            if (!context.authorization.sameBrowserSession(principal) ||
+                                !allowsClient(client, principal, currentRoles(principal))
+                            ) {
+                                // Spring consumes the pending request and returns access_denied before issuing a code.
+                                context.authorizationConsent.authorities { it.clear() }
+                            }
+                        }
+                    }
                     providers.filterIsInstance<OAuth2AuthorizationCodeRequestAuthenticationProvider>().forEach {
+                        it.setAuthorizationConsentRequired { context ->
+                            val request = context.getAuthentication<OAuth2AuthorizationCodeRequestAuthenticationToken>()
+                            isMcpClient(request.clientId) && request.scopes.any { scope -> scope != DevhubMcp.SCOPE }
+                        }
                         it.setAuthenticationValidator(
                             DEFAULT_REDIRECT_URI_VALIDATOR.andThen(::validateMcpAuthorization)
                                 .andThen(DEFAULT_SCOPE_VALIDATOR).andThen(::validateClientRole),
@@ -172,6 +198,7 @@ class SecurityConfig(
         googleRegistrations: ClientRegistrationRepository,
         googleUserService: OAuth2UserService<OidcUserRequest, OidcUser>,
     ): SecurityFilterChain {
+        if (properties.devhubMcpEnabled) http.addFilterBefore(browserSessions.authorizationFilter(), LogoutFilter::class.java)
         val logoutRequest = PathPatternRequestMatcher.withDefaults().matcher(HttpMethod.POST, BrowserSessions.LOGOUT_PATH)
         val registration = PathPatternRequestMatcher.withDefaults().matcher(HttpMethod.POST, DevhubMcp.REGISTRATION_PATH)
         http.authorizeHttpRequests {
@@ -286,7 +313,7 @@ class SecurityConfig(
         if (request.redirectUri !in context.registeredClient.redirectUris) {
             throw OAuth2AuthorizationCodeRequestAuthenticationException(OAuth2Error(OAuth2ErrorCodes.INVALID_REQUEST), null)
         }
-        if (request.scopes != setOf(DevhubMcp.SCOPE)) {
+        if (request.scopes.isEmpty() || !DevhubMcp.scopes.containsAll(request.scopes)) {
             throw OAuth2AuthorizationCodeRequestAuthenticationException(OAuth2Error(OAuth2ErrorCodes.INVALID_SCOPE), request)
         }
         if (request.additionalParameters[DevhubMcp.RESOURCE_PARAMETER] != DevhubMcp.RESOURCE) {
@@ -352,7 +379,7 @@ class SecurityConfig(
         ) throw OAuth2AuthenticationException(OAuth2Error(DevhubMcp.INVALID_TARGET))
 
         context.claims.audience(listOf(DevhubMcp.RESOURCE))
-        context.claims.claim("scope", DevhubMcp.SCOPE)
+        context.claims.claim("scope", DevhubMcp.format(context.authorizedScopes))
         context.claims.claim("roles", listOf(ADMIN_ROLE))
     }
 
