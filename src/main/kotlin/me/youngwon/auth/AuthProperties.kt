@@ -41,6 +41,7 @@ class AuthProperties(environment: Environment) {
     }
 
     val adminGoogleSubject = environment.getProperty("auth.google.admin-subject", "").trim()
+    val devhubMcpEnabled = environment.getProperty("auth.devhub-mcp.enabled", Boolean::class.javaObjectType, false)
 
     val google: Google = run {
         val id = environment.getRequiredProperty("auth.google.client-id")
@@ -54,6 +55,15 @@ class AuthProperties(environment: Environment) {
         devhub?.let {
             require(it.id != client.id && it.id != userClient.id) { "Devhub client ID must differ from Portfolio client IDs." }
             require(it.apiAudience != apiAudience) { "Devhub API audience must differ from the Portfolio API audience." }
+        }
+        if (devhubMcpEnabled) {
+            require(adminGoogleSubject.isNotBlank()) { "Set AUTH_ADMIN_GOOGLE_SUB to enable DevHub MCP." }
+            require(listOfNotNull(client.id, userClient.id, devhub?.id).none(DevhubMcp::isClient)) {
+                "The DevHub MCP client ID prefix is reserved."
+            }
+            require(apiAudience != DevhubMcp.RESOURCE && devhub?.apiAudience != DevhubMcp.RESOURCE) {
+                "The DevHub MCP audience is reserved."
+            }
         }
     }
 

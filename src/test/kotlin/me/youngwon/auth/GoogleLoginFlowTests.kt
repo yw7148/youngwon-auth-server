@@ -66,6 +66,7 @@ import java.util.concurrent.TimeUnit
         "auth.google.client-id=fixture-client",
         "auth.google.admin-subject=configured-admin-sub",
         "auth.google.client-secret=fixture-secret",
+        "auth.devhub-mcp.enabled=true",
     ],
 )
 @ActiveProfiles("local")
@@ -352,11 +353,18 @@ class GoogleLoginFlowTests @Autowired constructor(
             .run(
                 "--server.port=0", "--auth.issuer=$ISSUER", "--auth.api-audience=test-portfolio-api",
                 "--auth.google.client-id=fixture-client", "--auth.google.client-secret=fixture-secret",
+                "--auth.devhub-mcp.enabled=false",
                 "--spring.datasource.url=${oracle.jdbcUrl}", "--spring.datasource.username=${oracle.username}",
                 "--spring.datasource.password=${oracle.password}",
             ).use { restarted ->
                 val webServer = requireNotNull((restarted as ServletWebServerApplicationContext).webServer)
                 val otherOrigin = "http://127.0.0.1:${webServer.port}"
+                for (path in listOf("oauth-authorization-server", "openid-configuration")) {
+                    val discovery = json.readTree(get(URI.create("$otherOrigin/.well-known/$path")).body())
+                    assertThat(discovery.has("registration_endpoint")).isFalse()
+                    assertThat(discovery.path("scopes_supported").map { it.asString() }).doesNotContain(DevhubMcp.SCOPE)
+                }
+                assertThat(registerOrca("http://127.0.0.1:49152/callback", otherOrigin).statusCode()).isGreaterThanOrEqualTo(300)
                 val reopened = browserWith(requireNotNull(browserCookies.persistent), otherOrigin)
                 for ((client, callbackUri, scope, secret) in listOf(
                     ClientFlow(USER_CLIENT, USER_CALLBACK, "openid email", USER_SECRET),
@@ -503,6 +511,121 @@ class GoogleLoginFlowTests @Autowired constructor(
         val response = token(code, DEVHUB_CLIENT, null, DEVHUB_CALLBACK, "b".repeat(64))
         assertThat(response.statusCode()).isGreaterThanOrEqualTo(400)
         assertThat(json.readTree(response.body()).has("access_token")).isFalse()
+    }
+
+    @Test
+    fun `Orca registers its bound loopback callback and exchanges an SSO code for a narrow MCP token`() {
+        val listener = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        listener.createContext("/callback") { exchange ->
+            val body = exchange.requestURI.rawQuery.toByteArray(UTF_8)
+            exchange.sendResponseHeaders(200, body.size.toLong())
+            exchange.responseBody.use { it.write(body) }
+        }
+        listener.start()
+        try {
+            val callback = "http://127.0.0.1:${listener.address.port}/callback"
+            for (path in listOf("oauth-authorization-server", "openid-configuration")) {
+                val discovery = json.readTree(get(URI.create("$origin/.well-known/$path")).body())
+                assertThat(discovery["issuer"].asString()).isEqualTo(ISSUER)
+                assertThat(discovery["registration_endpoint"].asString()).isEqualTo("$ISSUER${DevhubMcp.REGISTRATION_PATH}")
+                assertThat(discovery["code_challenge_methods_supported"].map { it.asString() }).containsExactly("S256")
+                assertThat(discovery["token_endpoint_auth_methods_supported"].map { it.asString() }).contains("none")
+                assertThat(discovery["scopes_supported"].map { it.asString() }).contains(DevhubMcp.SCOPE).doesNotContain("offline_access")
+            }
+            val registration = registerOrca(callback)
+            assertThat(registration.statusCode()).isEqualTo(201)
+            assertThat(registration.headers().firstValue("Cache-Control")).hasValue("no-store")
+            assertThat(registeredRoles()).isEmpty()
+            val client = json.readTree(registration.body())
+            assertThat(client["redirect_uris"].map { it.asString() }).containsExactly(callback)
+            assertThat(client["grant_types"].map { it.asString() }).containsExactly("authorization_code")
+            assertThat(client["token_endpoint_auth_method"].asString()).isEqualTo("none")
+            assertThat(client["scope"].asString()).isEqualTo(DevhubMcp.SCOPE)
+            assertThat(client.has("client_secret")).isFalse()
+
+            google.subject = "configured-admin-sub"
+            login(ADMIN_CLIENT, ADMIN_CALLBACK, "openid")
+            val browser = browserWith(requireNotNull(browserCookies.persistent))
+            val address = redirect(get(mcpAuthorization(client["client_id"].asString(), callback), browser = browser))
+            assertThat(address.toString().substringBefore('?')).isEqualTo(callback)
+            val returned = get(address, browser = HttpClient.newHttpClient())
+            assertThat(returned.statusCode()).isEqualTo(200)
+            val parameters = parseForm(returned.body())
+            assertThat(parameters["state"]).isEqualTo("service-state")
+
+            val exchange = token(requireNotNull(parameters["code"]), client["client_id"].asString(), null, callback, resource = DevhubMcp.RESOURCE)
+            assertThat(exchange.statusCode()).isEqualTo(200)
+            val tokens = json.readTree(exchange.body())
+            assertThat(tokens["expires_in"].asInt()).isBetween(1, 300)
+            assertThat(tokens.has("id_token")).isFalse()
+            assertThat(tokens.has("refresh_token")).isFalse()
+            val access = decoder().decode(tokens["access_token"].asString())
+            assertThat(Duration.between(access.issuedAt, access.expiresAt)).isEqualTo(Duration.ofMinutes(5))
+            assertThat(access.subject).isEqualTo("google:configured-admin-sub")
+            assertThat(access.audience).containsExactly(DevhubMcp.RESOURCE)
+            assertThat(access.claims["scope"]).isEqualTo(DevhubMcp.SCOPE)
+            assertThat(access.getClaimAsStringList("roles")).containsExactly("ADMIN")
+        } finally {
+            listener.stop(0)
+        }
+    }
+
+    @Test
+    fun `Orca authorization requires its exact callback S256 scope and one resource at both endpoints`() {
+        val callback = "http://127.0.0.1:49152/callback"
+        for (invalid in listOf("http://localhost:49152/callback", "$callback?next=/", "http://127.0.0.1:65536/callback")) {
+            val response = registerOrca(invalid)
+            assertThat(response.statusCode()).isEqualTo(400)
+            assertThat(json.readTree(response.body())["error"].asString()).isEqualTo("invalid_redirect_uri")
+        }
+        val client = json.readTree(registerOrca(callback).body())["client_id"].asString()
+        google.subject = "configured-admin-sub"
+        login(ADMIN_CLIENT, ADMIN_CALLBACK, "openid")
+        val changedPort = get(mcpAuthorization(client, "http://127.0.0.1:49153/callback"))
+        assertThat(changedPort.statusCode()).isEqualTo(400)
+        assertThat(changedPort.headers().firstValue("Location")).isEmpty()
+        for ((error, fields) in listOf(
+            "invalid_request" to mapOf("code_challenge_method" to "plain"),
+            "invalid_scope" to mapOf("scope" to "openid"),
+            "invalid_scope" to mapOf("scope" to null),
+            "invalid_target" to mapOf("resource" to null),
+            "invalid_target" to mapOf("resource" to "${DevhubMcp.RESOURCE}/"),
+        )) {
+            assertThat(query(redirect(get(mcpAuthorization(client, callback, fields))))["error"]).isEqualTo(error)
+        }
+        val duplicate = URI.create("${mcpAuthorization(client, callback)}&${form(mapOf("resource" to DevhubMcp.RESOURCE))}")
+        assertThat(query(redirect(get(duplicate)))["error"]).isEqualTo("invalid_target")
+
+        val code = requireNotNull(query(redirect(get(mcpAuthorization(client, callback))))["code"])
+        for (resource in listOf(null, "https://devhub-api.youngwon.me/")) {
+            val response = token(code, client, null, callback, resource = resource)
+            assertThat(response.statusCode()).isEqualTo(400)
+            assertThat(json.readTree(response.body())["error"].asString()).isEqualTo("invalid_target")
+        }
+        val wrongVerifier = token(code, client, null, callback, "b".repeat(64), resource = DevhubMcp.RESOURCE)
+        assertThat(json.readTree(wrongVerifier.body()).has("access_token")).isFalse()
+        assertThat(token(code, client, null, callback, resource = DevhubMcp.RESOURCE).statusCode()).isEqualTo(200)
+    }
+
+    @Test
+    fun `MCP authorization excludes other admins and rechecks the configured admin at exchange`() {
+        val callback = "http://127.0.0.1:49152/callback"
+        val client = json.readTree(registerOrca(callback).body())["client_id"].asString()
+        val authorization = mcpAuthorization(client, callback)
+        login(USER_CLIENT, USER_CALLBACK, "openid email")
+        grantAdmin()
+        assertThat(query(redirect(get(authorization)))["error"]).isEqualTo("access_denied")
+
+        google.subject = "configured-admin-sub"
+        google.email = "configured@example.test"
+        val browser = HttpClient.newBuilder().cookieHandler(BrowserCookies()).build()
+        var next = authorization
+        repeat(5) { next = redirect(get(next, browser = browser)) }
+        val code = requireNotNull(query(next)["code"])
+        jdbc.update("DELETE FROM auth_user_roles WHERE role_id = (SELECT id FROM auth_roles WHERE name = 'ADMIN')")
+        val response = token(code, client, null, callback, resource = DevhubMcp.RESOURCE)
+        assertThat(response.statusCode()).isEqualTo(400)
+        assertThat(json.readTree(response.body())["error"].asString()).isEqualTo("invalid_grant")
     }
 
     @Test
@@ -689,6 +812,27 @@ class GoogleLoginFlowTests @Autowired constructor(
         return URI.create("$origin/oauth2/authorize?${form(fields)}")
     }
 
+    private fun registerOrca(callback: String, registrationOrigin: String = origin): HttpResponse<String> {
+        val metadata = mapOf(
+            "client_name" to "Orca",
+            "redirect_uris" to listOf(callback),
+            "grant_types" to listOf("authorization_code", "refresh_token"),
+            "response_types" to listOf("code"),
+            "token_endpoint_auth_method" to "none",
+            "scope" to DevhubMcp.SCOPE,
+        )
+        val request = HttpRequest.newBuilder(URI.create("$registrationOrigin${DevhubMcp.REGISTRATION_PATH}"))
+            .header("Content-Type", "application/json")
+            .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(metadata))).build()
+        return HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString())
+    }
+
+    private fun mcpAuthorization(client: String, callback: String, overrides: Map<String, String?> = emptyMap()): URI {
+        val fields = query(authorization(client, callback, DevhubMcp.SCOPE)) - "nonce" + ("resource" to DevhubMcp.RESOURCE)
+        val parameters = (fields + overrides).mapNotNull { (key, value) -> value?.let { key to it } }.toMap()
+        return URI.create("$origin/oauth2/authorize?${form(parameters)}")
+    }
+
     private fun accountSelection(vararg fields: Pair<String, String>): URI {
         return devhubAuthorization("prompt" to "select_account", *fields)
     }
@@ -724,6 +868,7 @@ class GoogleLoginFlowTests @Autowired constructor(
     private fun token(
         code: String, client: String, secret: String?, callback: String,
         verifier: String = VERIFIER, requestOrigin: String? = null, tokenOrigin: String = origin,
+        resource: String? = null,
     ): HttpResponse<String> {
         val fields = mutableMapOf(
             "grant_type" to "authorization_code",
@@ -731,6 +876,7 @@ class GoogleLoginFlowTests @Autowired constructor(
             "redirect_uri" to callback,
             "code_verifier" to verifier,
         )
+        resource?.let { fields["resource"] = it }
         val request = HttpRequest.newBuilder(URI.create("$tokenOrigin/oauth2/token"))
             .header("Content-Type", "application/x-www-form-urlencoded")
         if (secret == null) {
