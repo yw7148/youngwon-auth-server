@@ -198,4 +198,4 @@ MCP 연결 해제는 독립적입니다. 폐기나 역할 회수 전 발급한 J
 
 버전 태그를 푸시하면 [릴리스 워크플로](.github/workflows/ci-release.yml)가 테스트 후 Docker Hub의 `yw7148/youngwon-auth-server`에 버전 태그와 `latest`를 게시합니다. 이미지는 `linux/amd64`와 `linux/arm64`를 지원합니다. 게시에는 GitHub Actions의 `prod` 환경에 `DOCKERHUB_USERNAME`과 쓰기 권한이 있는 `DOCKERHUB_TOKEN`이 필요합니다.
 
-이 저장소의 라이선스는 미지정입니다.
+직접 작성한 구현 코드와 빌드·배포 설정 코드에만 [MIT 라이선스](LICENSE)가 적용되며, 문서·소개글·고지 자체와 제3자 배포물·외부 권리는 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) 기준에 따라 제외됩니다.
