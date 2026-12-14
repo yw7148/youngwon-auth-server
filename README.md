@@ -36,10 +36,14 @@ curl -fsS http://127.0.0.1:9000/oauth2/jwks
 
 빌드와 테스트는 `./gradlew clean test bootJar`로 실행합니다. 통합 테스트는 Docker의 Oracle 컨테이너와 테스트용 Google OIDC 서버로 PKCE, JWT, DB 권한, 세션 재사용과 로그아웃을 검증합니다. [통합 테스트](src/test/kotlin/me/youngwon/auth/GoogleLoginFlowTests.kt) · [설정 테스트](src/test/kotlin/me/youngwon/auth/AuthPropertiesTests.kt)
 
-<details>
-<summary>로컬에서 Authorization Code + PKCE 직접 확인</summary>
+### PKCE 로그인 재현
 
-`portfolio-user`의 기본 콜백을 사용합니다. 브라우저에서 아래 명령이 출력한 URL을 열고 로그인합니다.
+로컬 `portfolio-user` 클라이언트로 인가 코드를 받아 토큰으로 교환하는 예시입니다.
+
+<details>
+<summary>로컬 로그인 명령 보기</summary>
+
+브라우저에서 아래 명령이 출력한 URL을 열고 로그인합니다.
 
 ```sh
 ISSUER=http://127.0.0.1:9000
