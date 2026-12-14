@@ -170,4 +170,4 @@ Orca는 로그인 시 자신이 연 `http://127.0.0.1:<port>/callback` 하나를
 
 버전 태그를 푸시하면 [릴리스 워크플로](.github/workflows/ci-release.yml)가 테스트 후 Docker Hub의 `yw7148/youngwon-auth-server`에 버전 태그와 `latest`를 게시합니다. 이미지는 `linux/amd64`와 `linux/arm64`를 지원합니다. 게시에는 GitHub Actions의 `prod` 환경에 `DOCKERHUB_USERNAME`과 쓰기 권한이 있는 `DOCKERHUB_TOKEN`이 필요합니다.
 
-이 저장소의 라이선스는 미지정입니다.
+직접 작성한 코드는 [MIT 라이선스](LICENSE)를 따릅니다. 포함된 제3자 배포물과 외부 권리·제외 범위는 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)를 참고하세요.
