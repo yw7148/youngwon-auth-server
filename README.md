@@ -102,6 +102,8 @@ keytool -genkeypair -alias auth-signing -keyalg RSA -keysize 2048 \
 
 DevHub는 운영 기본값이 비활성입니다. `AUTH_DEVHUB_ENABLED=true`로 등록할 때 `AUTH_DEVHUB_CLIENT_ID`, `AUTH_DEVHUB_CLIENT_REDIRECT_URI`, `AUTH_DEVHUB_ORIGIN`을 설정합니다. 콜백은 등록한 Origin에 속해야 하며, `AUTH_DEVHUB_API_AUDIENCE`는 포트폴리오와 다른 값이어야 합니다(기본 `devhub-api`). 등록 Origin의 discovery·JWKS 조회와 토큰 교환에는 브라우저 쿠키를 보내지 않습니다.
 
+[운영 배포 안내](https://github.com/yw7148/server/blob/main/apps/auth-server/README.md)
+
 </details>
 
 ## 세션과 토큰
