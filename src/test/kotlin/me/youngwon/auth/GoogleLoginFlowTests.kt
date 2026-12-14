@@ -658,6 +658,26 @@ class GoogleLoginFlowTests @Autowired constructor(
     }
 
     @Test
+    fun `consent cannot survive a new browser session for the same admin`() {
+        google.subject = "configured-admin-sub"
+        login(ADMIN_CLIENT, ADMIN_CALLBACK, "openid")
+        val scope = DevhubMcp.format(DevhubMcp.scopes)
+        val client = json.readTree(registerOrca(mcpCallback, scope = scope).body())["client_id"].asString()
+        val request = mcpAuthorization(client, mcpCallback, mapOf("scope" to scope))
+        val stale = redirect(get(request))
+        assertThat(get(stale).statusCode()).isEqualTo(200)
+        jdbc.update("DELETE FROM auth_browser_sessions")
+        login(ADMIN_CLIENT, ADMIN_CALLBACK, "openid")
+        assertThat(get(stale).statusCode()).isEqualTo(400)
+        val denied = query(redirect(decide(stale, client, DevhubMcp.scopes)))
+        assertThat(denied).containsEntry("error", "access_denied").doesNotContainKey("code")
+        val fresh = redirect(get(request))
+        assertThat(get(fresh).statusCode()).isEqualTo(200)
+        val code = query(redirect(decide(fresh, client, DevhubMcp.scopes))).getValue("code")
+        assertThat(token(code, client, null, mcpCallback, resource = DevhubMcp.RESOURCE).statusCode()).isEqualTo(200)
+    }
+
+    @Test
     fun `ordinary users and unrelated admins cannot open elevated MCP consent`() {
         val scope = DevhubMcp.format(DevhubMcp.scopes)
         val client = json.readTree(registerOrca(mcpCallback, scope = scope).body())["client_id"].asString()

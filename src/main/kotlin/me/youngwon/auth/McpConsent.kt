@@ -5,6 +5,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty
 import org.springframework.http.MediaType
 import org.springframework.security.core.Authentication
 import org.springframework.security.oauth2.core.endpoint.OAuth2AuthorizationRequest
+import org.springframework.security.oauth2.server.authorization.OAuth2Authorization
 import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationConsent
 import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationConsentService
 import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationService
@@ -13,6 +14,13 @@ import org.springframework.web.bind.annotation.GetMapping
 import org.springframework.web.bind.annotation.RequestParam
 import org.springframework.web.bind.annotation.RestController
 import org.springframework.web.util.HtmlUtils
+import java.security.Principal
+
+internal fun OAuth2Authorization.sameBrowserSession(current: Authentication): Boolean {
+    val original = getAttribute<Authentication>(Principal::class.java.name)?.principal as? BrowserIdentity ?: return false
+    val active = current.principal as? BrowserIdentity ?: return false
+    return principalName == current.name && original.sessionId == active.sessionId
+}
 
 // A loopback port can be reused by another app. Never remember approval by client ID.
 internal object ConnectionConsent : OAuth2AuthorizationConsentService {
@@ -33,9 +41,9 @@ internal class McpConsent(private val authorizations: OAuth2AuthorizationService
         // Only Spring's pending authorization determines the callback and permissions shown.
         val pending = authorizations.findByToken(state, OAuth2TokenType("state"))
         val request = pending?.getAttribute<OAuth2AuthorizationRequest>(OAuth2AuthorizationRequest::class.java.name)
-        if (request == null || pending.principalName != principal.name || !DevhubMcp.isClient(request.clientId)) {
+        if (request == null || !pending.sameBrowserSession(principal) || !DevhubMcp.isClient(request.clientId)) {
             response.status = 400
-            return ""
+            return "승인 요청이 만료되었습니다. 앱에서 다시 연결해 주세요."
         }
         response.setHeader("Cache-Control", "no-store")
         response.setHeader("Referrer-Policy", "no-referrer")

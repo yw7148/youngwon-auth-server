@@ -44,6 +44,8 @@ import org.springframework.security.oauth2.server.authorization.authentication.O
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeRequestAuthenticationToken
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeRequestAuthenticationValidator.DEFAULT_REDIRECT_URI_VALIDATOR
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeRequestAuthenticationValidator.DEFAULT_SCOPE_VALIDATOR
+import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationConsentAuthenticationProvider
+import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationConsentAuthenticationToken
 import org.springframework.security.oauth2.server.authorization.client.InMemoryRegisteredClientRepository
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClient
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClientRepository
@@ -142,6 +144,20 @@ class SecurityConfig(
                 if (properties.devhubMcpEnabled) endpoint.consentPage(McpConsent.PATH)
                 endpoint.authorizationRequestConverter(prompts::convert)
                 endpoint.authenticationProviders { providers ->
+                    providers.filterIsInstance<OAuth2AuthorizationConsentAuthenticationProvider>().forEach { provider ->
+                        provider.setAuthorizationConsentCustomizer { context ->
+                            val client = context.registeredClient.clientId
+                            if (!isMcpClient(client)) return@setAuthorizationConsentCustomizer
+                            val consent = context.getAuthentication<OAuth2AuthorizationConsentAuthenticationToken>()
+                            val principal = consent.principal as Authentication
+                            if (!context.authorization.sameBrowserSession(principal) ||
+                                !allowsClient(client, principal, currentRoles(principal))
+                            ) {
+                                // Spring consumes the pending request and returns access_denied before issuing a code.
+                                context.authorizationConsent.authorities { it.clear() }
+                            }
+                        }
+                    }
                     providers.filterIsInstance<OAuth2AuthorizationCodeRequestAuthenticationProvider>().forEach {
                         it.setAuthorizationConsentRequired { context ->
                             val request = context.getAuthentication<OAuth2AuthorizationCodeRequestAuthenticationToken>()
