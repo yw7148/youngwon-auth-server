@@ -55,18 +55,21 @@ internal class McpTokenFilter(
             return
         }
         if (request.getParameter("resource") != DevhubMcp.RESOURCE) return error(DevhubMcp.INVALID_TARGET)
-        val scope = request.getParameter("scope")
-        if (scope != null && scope != DevhubMcp.SCOPE) return error("invalid_scope")
-        val result = grants.rotate(client, token, ::sign) ?: return error("invalid_grant")
+        val scopes = request.getParameter("scope")?.let { DevhubMcp.parse(it) ?: return error("invalid_scope") }
+        val result = try {
+            grants.rotate(client, token, scopes, ::sign) ?: return error("invalid_grant")
+        } catch (_: McpRefreshGrants.InvalidRefreshScope) {
+            return error("invalid_scope")
+        }
         response.contentType = MediaType.APPLICATION_JSON_VALUE
         json.writeValue(response.outputStream, result)
     }
 
-    private fun sign(subject: String, now: Instant): String {
+    private fun sign(subject: String, now: Instant, scope: String): String {
         val claims = JwtClaimsSet.builder().issuer(issuer).subject("google:$subject")
             .issuedAt(now).notBefore(now).expiresAt(now.plus(DevhubMcp.accessLifetime))
             .id(UUID.randomUUID().toString()).audience(listOf(DevhubMcp.RESOURCE))
-            .claim("scope", DevhubMcp.SCOPE).claim("roles", listOf("ADMIN")).build()
+            .claim("scope", scope).claim("roles", listOf("ADMIN")).build()
         return encoder.encode(JwtEncoderParameters.from(claims)).tokenValue
     }
 }

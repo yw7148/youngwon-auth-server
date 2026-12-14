@@ -41,7 +41,7 @@ class BrowserSessions(
         private fun path(request: HttpServletRequest) = request.requestURI.removePrefix(request.contextPath)
 
         override fun shouldNotFilter(request: HttpServletRequest): Boolean =
-            path(request) != "/oauth2/authorize" && path(request) != "/connect/logout"
+            path(request) != "/oauth2/authorize" && path(request) != "/connect/logout" && path(request) != McpConsent.PATH
 
         override fun doFilterInternal(request: HttpServletRequest, response: HttpServletResponse, chain: FilterChain) {
             val credential = credential(request)

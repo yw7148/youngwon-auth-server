@@ -25,29 +25,44 @@ internal object DevhubMcp {
     const val RESOURCE_PARAMETER = "resource"
     const val RESOURCE = "https://devhub-api.youngwon.me/mcp"
     const val SCOPE = "devhub:drafts:read"
+    const val WRITE = "devhub:drafts:write"
+    const val PUBLISH = "devhub:drafts:publish"
+    private val scopeCodes = mapOf(SCOPE to "r", WRITE to "w", PUBLISH to "p")
+    val scopes = scopeCodes.keys
+
+    fun parse(value: String): Set<String>? = value.split(' ').toSet().takeIf { scopes.containsAll(it) }
+    fun format(values: Set<String>): String = scopes.filter { it in values }.joinToString(" ")
+
     const val INVALID_TARGET = "invalid_target"
     private const val CLIENT_ID_PREFIX = "devhub-mcp-orca-"
     private const val PORT_PATTERN = "[1-9][0-9]{0,4}"
     private val callbackPattern = Regex("http://127\\.0\\.0\\.1:($PORT_PATTERN)/callback")
     private const val CODE_ONLY = "-code"
-    private val clientPattern = Regex("$CLIENT_ID_PREFIX($PORT_PATTERN)(?:$CODE_ONLY)?")
+    private val clientPattern = Regex("$CLIENT_ID_PREFIX($PORT_PATTERN)(-[rwp]{1,3})?(?:$CODE_ONLY)?")
 
     fun isClient(clientId: String): Boolean = clientId.startsWith(CLIENT_ID_PREFIX)
 
-    // Preserve Orca's port-based ID and distinguish code-only registrations without storing DCR state.
-    fun clientId(callback: String, refresh: Boolean = true): String? = port(callbackPattern, callback)?.let {
-        "$CLIENT_ID_PREFIX$it" + if (refresh) "" else CODE_ONLY
-    }
+    // Existing port-based IDs always mean read-only. Encode other registrations in canonical order.
+    fun clientId(callback: String, refresh: Boolean = true, requested: Set<String> = setOf(SCOPE)): String? =
+        port(callbackPattern, callback)?.let {
+            val codes = scopeCodes.filterKeys(requested::contains).values.joinToString("")
+            val suffix = if (codes == "r") "" else "-$codes"
+            "$CLIENT_ID_PREFIX$it$suffix" + if (refresh) "" else CODE_ONLY
+        }
 
     fun registeredClient(clientId: String): RegisteredClient? = port(clientPattern, clientId)?.let { port ->
+        val callback = "http://127.0.0.1:$port/callback"
+        val codes = clientPattern.matchEntire(clientId)!!.groupValues[2].ifEmpty { "r" }
+        val allowed = scopeCodes.filterValues { it in codes }.keys
+        if (clientId(callback, !clientId.endsWith(CODE_ONLY), allowed) != clientId) return null
         RegisteredClient.withId(clientId)
             .clientId(clientId)
             .clientName("Orca")
             .clientAuthenticationMethod(ClientAuthenticationMethod.NONE)
             .authorizationGrantType(AuthorizationGrantType.AUTHORIZATION_CODE)
             .apply { if (!clientId.endsWith(CODE_ONLY)) authorizationGrantType(AuthorizationGrantType.REFRESH_TOKEN) }
-            .redirectUri("http://127.0.0.1:$port/callback")
-            .scope(SCOPE)
+            .redirectUri(callback)
+            .scopes { it.addAll(allowed) }
             .clientSettings(ClientSettings.builder().requireProofKey(true).build())
             .tokenSettings(TokenSettings.builder().accessTokenTimeToLive(accessLifetime)
                 .refreshTokenTimeToLive(refreshLifetime).reuseRefreshTokens(false).build())
@@ -74,11 +89,13 @@ internal class DevhubMcpRegistration(private val json: JsonMapper) {
         val authorizationCode = AuthorizationGrantType.AUTHORIZATION_CODE.value
         val grants = request.strings("grant_types")?.sorted()
         val refresh = grants == listOf(authorizationCode, AuthorizationGrantType.REFRESH_TOKEN.value)
-        val clientId = DevhubMcp.clientId(callback, refresh) ?: return error("invalid_redirect_uri")
+        val scopes = if (!request.has("scope")) setOf(DevhubMcp.SCOPE)
+            else request.path("scope").takeIf { it.isString }?.asString()?.let(DevhubMcp::parse)
+                ?: return error("invalid_client_metadata")
+        val clientId = DevhubMcp.clientId(callback, refresh, scopes) ?: return error("invalid_redirect_uri")
         if ((!refresh && grants != listOf(authorizationCode)) ||
             request.path("token_endpoint_auth_method").asString() != ClientAuthenticationMethod.NONE.value ||
-            request.strings("response_types") != listOf("code") ||
-            (request.has("scope") && request.path("scope").asString() != DevhubMcp.SCOPE)
+            request.strings("response_types") != listOf("code")
         ) return error("invalid_client_metadata")
 
         return ResponseEntity.status(HttpStatus.CREATED).cacheControl(CacheControl.noStore()).body(mapOf(
@@ -88,7 +105,7 @@ internal class DevhubMcpRegistration(private val json: JsonMapper) {
             "grant_types" to requireNotNull(grants),
             "response_types" to listOf("code"),
             "token_endpoint_auth_method" to ClientAuthenticationMethod.NONE.value,
-            "scope" to DevhubMcp.SCOPE,
+            "scope" to DevhubMcp.format(scopes),
         ))
     }
 
