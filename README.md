@@ -110,6 +110,34 @@ DevHub는 운영 기본값이 비활성입니다. `AUTH_DEVHUB_ENABLED=true`로 
 
 </details>
 
+### DevHub MCP와 Orca
+
+<details>
+<summary>Orca 클라이언트 등록과 토큰 계약</summary>
+
+`AUTH_DEVHUB_MCP_ENABLED=true`를 설정하면 기존 발급자의 OAuth 및 OIDC discovery가
+`POST /oauth2/register/devhub-mcp`와 `S256`을 광고합니다. 기본값은 `false`입니다.
+활성화하려면 기존 `AUTH_ADMIN_GOOGLE_SUB`가 설정되어 있어야 합니다.
+Orca는 로그인 시 자신이 연 `http://127.0.0.1:<port>/callback` 하나를 동적으로 등록합니다.
+등록 결과의 공개 클라이언트는 해당 콜백과 Authorization Code + PKCE(S256)를 사용합니다.
+같은 콜백에 대한 등록은 같은 클라이언트 ID를 반환합니다. [Orca MCP 공식 문서](https://orca.dev/docs/agents/mcp-servers)
+
+기존 Google 로그인과 중앙 브라우저 세션을 사용합니다. 발급자는 인가 요청과 코드
+교환에서 `resource=https://devhub-api.youngwon.me/mcp`를 확인하고, 설정된 Google
+사용자가 현재 DB에서 `ADMIN`을 보유할 때만 토큰을 발급합니다. 토큰의 `aud`는 이
+리소스 URL 하나이며 `scope`는 문자열 `devhub:drafts:read`, `roles`는 `["ADMIN"]`,
+`sub`는 `google:<Google sub>`입니다. 액세스 토큰은 5분 후 만료되며 Orca에서 다시
+로그인합니다. 유효한 중앙 브라우저 세션이 있으면 기존 로그인을 재사용합니다.
+
+운영 게이트웨이는 MCP의 `401` 응답에서 보호 리소스 메타데이터 URL
+`https://devhub-api.youngwon.me/.well-known/oauth-protected-resource/mcp`를 알려주고,
+메타데이터는 발급자 `https://auth.youngwon.me`, MCP 리소스와 읽기 scope를 광고해야 합니다.
+게이트웨이와 DevHub API는 발급자의 서명, 만료, MCP audience, 읽기 scope와 지정 관리자
+계약을 적용합니다. 배포에는 발급자의 discovery, 등록, 인가, 토큰 및 JWKS 경로 공개가
+필요합니다.
+
+</details>
+
 ## 세션과 토큰
 
 공통 세션이 유효하면 앱은 `prompt=none` 인가로 Google 화면 없이 새 토큰을 받을 수 있습니다. Gateway는 JWKS 공개 키로 액세스 토큰의 RS256 서명을 확인하고 issuer, API audience, 만료와 권한을 검사합니다. 보호된 관리자 경로에는 `roles`의 `ADMIN`이 필요합니다.

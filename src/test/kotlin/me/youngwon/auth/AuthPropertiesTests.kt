@@ -50,14 +50,34 @@ class AuthPropertiesTests {
             assertThat(it).hasNotFailed()
             val properties = it.getBean(AuthProperties::class.java)
             assertThat(properties.devhub).isNull()
+            assertThat(properties.devhubMcpEnabled).isFalse()
             val security = SecurityConfig(
                 properties, mock(AuthUserRepository::class.java), mock(BrowserSessions::class.java),
                 mock(BrowserSessionRepository::class.java), mock(ClientRegistrationRepository::class.java),
             )
             val clients = security.registeredClients(security.passwordEncoder())
             assertThat(clients.findByClientId("devhub-web")).isNull()
+            assertThat(clients.findByClientId("devhub-mcp-orca-49152")).isNull()
             assertThat(clients.findByClientId("test-client")).isNotNull()
             assertThat(clients.findByClientId("test-user-client")).isNotNull()
+        }
+    }
+
+    @Test
+    fun `DevHub MCP requires a configured personal admin and keeps its audience separate`() {
+        val enabled = requiredValues + ("AUTH_DEVHUB_MCP_ENABLED" to "true")
+        withValues(enabled) {
+            assertThat(it).hasFailed()
+            assertThat(it.startupFailure).hasRootCauseMessage("Set AUTH_ADMIN_GOOGLE_SUB to enable DevHub MCP.")
+        }
+        val configured = enabled + ("AUTH_ADMIN_GOOGLE_SUB" to "fixture-admin")
+        withValues(configured + ("AUTH_API_AUDIENCE" to DevhubMcp.RESOURCE)) {
+            assertThat(it).hasFailed()
+            assertThat(it.startupFailure).hasRootCauseMessage("The DevHub MCP audience is reserved.")
+        }
+        withValues(configured) {
+            assertThat(it).hasNotFailed()
+            assertThat(it.getBean(AuthProperties::class.java).devhubMcpEnabled).isTrue()
         }
     }
 
