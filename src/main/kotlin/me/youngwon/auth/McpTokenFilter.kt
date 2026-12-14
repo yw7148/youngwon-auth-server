@@ -28,13 +28,13 @@ internal class McpTokenFilter(
         val revoke = request.servletPath == "/oauth2/revoke"
         if (request.method != "POST" || (!revoke && request.servletPath != "/oauth2/token") ||
             (!revoke && request.getParameter("grant_type") != "refresh_token") ||
-            (revoke && !DevhubMcp.isClient(request.getParameter("client_id").orEmpty()))
+            !DevhubMcp.isClient(request.getParameter("client_id").orEmpty())
         ) return chain.doFilter(request, response)
 
         response.setHeader("Cache-Control", "no-store")
         response.setHeader("Pragma", "no-cache")
-        response.contentType = MediaType.APPLICATION_JSON_VALUE
         fun error(code: String) {
+            response.contentType = MediaType.APPLICATION_JSON_VALUE
             response.status = 400
             json.writeValue(response.outputStream, mapOf("error" to code))
         }
@@ -42,7 +42,7 @@ internal class McpTokenFilter(
         val allowed = if (revoke) setOf("client_id", "token", "token_type_hint")
             else setOf("client_id", "grant_type", "refresh_token", "resource", "scope")
         if (request.queryString != null || request.getHeader("Authorization") != null ||
-            !request.contentType.orEmpty().substringBefore(';').equals(MediaType.APPLICATION_FORM_URLENCODED_VALUE, true) ||
+            !request.contentType.orEmpty().substringBefore(';').trim().equals(MediaType.APPLICATION_FORM_URLENCODED_VALUE, true) ||
             request.parameterMap.any { (key, values) -> key !in allowed || values.size != 1 }
         ) return error("invalid_request")
         val client = request.getParameter("client_id").orEmpty()
@@ -58,11 +58,11 @@ internal class McpTokenFilter(
         val scope = request.getParameter("scope")
         if (scope != null && scope != DevhubMcp.SCOPE) return error("invalid_scope")
         val result = grants.rotate(client, token, ::sign) ?: return error("invalid_grant")
+        response.contentType = MediaType.APPLICATION_JSON_VALUE
         json.writeValue(response.outputStream, result)
     }
 
-    private fun sign(subject: String): String {
-        val now = Instant.now()
+    private fun sign(subject: String, now: Instant): String {
         val claims = JwtClaimsSet.builder().issuer(issuer).subject("google:$subject")
             .issuedAt(now).notBefore(now).expiresAt(now.plus(DevhubMcp.accessLifetime))
             .id(UUID.randomUUID().toString()).audience(listOf(DevhubMcp.RESOURCE))

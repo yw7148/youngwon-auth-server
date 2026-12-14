@@ -94,7 +94,7 @@ class SecurityConfig(
                 handler.setAccessTokenResponseCustomizer { context ->
                     val result = context.getAuthentication<OAuth2AccessTokenAuthenticationToken>()
                     val client = result.registeredClient.clientId
-                    if (isMcpClient(client)) {
+                    if (isMcpClient(client) && AuthorizationGrantType.REFRESH_TOKEN in result.registeredClient.authorizationGrantTypes) {
                         context.accessTokenResponse.refreshToken(grants.issue(client))
                     }
                 }
