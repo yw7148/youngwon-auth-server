@@ -28,11 +28,14 @@ import org.springframework.security.oauth2.core.AuthorizationGrantType
 import org.springframework.security.oauth2.core.ClientAuthenticationMethod
 import org.springframework.security.oauth2.core.OAuth2Error
 import org.springframework.security.oauth2.core.OAuth2AuthenticationException
+import org.springframework.security.oauth2.core.OAuth2ErrorCodes
+import org.springframework.security.oauth2.core.endpoint.OAuth2AuthorizationRequest
 import org.springframework.security.oauth2.core.oidc.OidcScopes
 import org.springframework.security.oauth2.core.oidc.endpoint.OidcParameterNames
 import org.springframework.security.oauth2.core.oidc.user.OidcUser
 import org.springframework.security.oauth2.jwt.JwtDecoder
 import org.springframework.security.oauth2.server.authorization.OAuth2TokenType
+import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeAuthenticationToken
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeRequestAuthenticationContext
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeRequestAuthenticationException
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeRequestAuthenticationProvider
@@ -41,6 +44,7 @@ import org.springframework.security.oauth2.server.authorization.authentication.O
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeRequestAuthenticationValidator.DEFAULT_SCOPE_VALIDATOR
 import org.springframework.security.oauth2.server.authorization.client.InMemoryRegisteredClientRepository
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClient
+import org.springframework.security.oauth2.server.authorization.client.RegisteredClientRepository
 import org.springframework.security.oauth2.server.authorization.oidc.authentication.OidcLogoutAuthenticationToken
 import org.springframework.security.oauth2.server.authorization.oidc.web.authentication.OidcLogoutAuthenticationSuccessHandler
 import org.springframework.security.oauth2.server.authorization.settings.AuthorizationServerSettings
@@ -71,6 +75,9 @@ class SecurityConfig(
     private val prompts = AuthorizationPrompts(
         setOfNotNull(properties.client.id, properties.userClient.id, properties.devhub?.id), googleRegistrations,
     )
+    private val mcpRegistrationEndpoint = if (properties.devhubMcpEnabled) {
+        properties.issuer.trimEnd('/') + DevhubMcp.REGISTRATION_PATH
+    } else null
 
     @Bean
     @Order(1)
@@ -90,23 +97,17 @@ class SecurityConfig(
                     }
                     endpoint.logoutResponseHandler(success)
                 }
-                if (properties.devhub != null) {
-                    oidc.providerConfigurationEndpoint { endpoint ->
-                        endpoint.providerConfigurationCustomizer { metadata ->
-                            metadata.tokenEndpointAuthenticationMethods { methods ->
-                                if (ClientAuthenticationMethod.NONE.value !in methods) methods.add(ClientAuthenticationMethod.NONE.value)
-                            }
-                        }
+                oidc.providerConfigurationEndpoint { endpoint ->
+                    endpoint.providerConfigurationCustomizer { metadata ->
+                        metadata.tokenEndpointAuthenticationMethods(::addPublicClientAuthentication)
+                        mcpRegistrationEndpoint?.let { metadata.clientRegistrationEndpoint(it).scope(DevhubMcp.SCOPE) }
                     }
                 }
             }
-            if (properties.devhub != null) {
-                authorizationServer.authorizationServerMetadataEndpoint { endpoint ->
-                    endpoint.authorizationServerMetadataCustomizer { metadata ->
-                        metadata.tokenEndpointAuthenticationMethods { methods ->
-                            if (ClientAuthenticationMethod.NONE.value !in methods) methods.add(ClientAuthenticationMethod.NONE.value)
-                        }
-                    }
+            authorizationServer.authorizationServerMetadataEndpoint { endpoint ->
+                endpoint.authorizationServerMetadataCustomizer { metadata ->
+                    metadata.tokenEndpointAuthenticationMethods(::addPublicClientAuthentication)
+                    mcpRegistrationEndpoint?.let { metadata.clientRegistrationEndpoint(it).scope(DevhubMcp.SCOPE) }
                 }
             }
             authorizationServer.authorizationEndpoint { endpoint ->
@@ -114,7 +115,8 @@ class SecurityConfig(
                 endpoint.authenticationProviders { providers ->
                     providers.filterIsInstance<OAuth2AuthorizationCodeRequestAuthenticationProvider>().forEach {
                         it.setAuthenticationValidator(
-                            DEFAULT_REDIRECT_URI_VALIDATOR.andThen(DEFAULT_SCOPE_VALIDATOR).andThen(::validateClientRole),
+                            DEFAULT_REDIRECT_URI_VALIDATOR.andThen(::validateMcpAuthorization)
+                                .andThen(DEFAULT_SCOPE_VALIDATOR).andThen(::validateClientRole),
                         )
                     }
                 }
@@ -134,6 +136,12 @@ class SecurityConfig(
         return http.build()
     }
 
+    private fun addPublicClientAuthentication(methods: MutableList<String>) {
+        if ((properties.devhub != null || properties.devhubMcpEnabled) && ClientAuthenticationMethod.NONE.value !in methods) {
+            methods.add(ClientAuthenticationMethod.NONE.value)
+        }
+    }
+
     @Bean
     @Order(2)
     fun loginChain(
@@ -142,9 +150,17 @@ class SecurityConfig(
         googleUserService: OAuth2UserService<OidcUserRequest, OidcUser>,
     ): SecurityFilterChain {
         val logoutRequest = PathPatternRequestMatcher.withDefaults().matcher(HttpMethod.POST, BrowserSessions.LOGOUT_PATH)
-        http.authorizeHttpRequests { it.requestMatchers(logoutRequest).permitAll().anyRequest().authenticated() }
+        val registration = PathPatternRequestMatcher.withDefaults().matcher(HttpMethod.POST, DevhubMcp.REGISTRATION_PATH)
+        http.authorizeHttpRequests {
+            it.requestMatchers(logoutRequest).permitAll()
+            if (properties.devhubMcpEnabled) it.requestMatchers(registration).permitAll()
+            it.anyRequest().authenticated()
+        }
         // The browser API requires an exact Origin and a preflighted logout header in place of the form CSRF token.
-        http.csrf { it.ignoringRequestMatchers(logoutRequest) }
+        http.csrf {
+            it.ignoringRequestMatchers(logoutRequest)
+            if (properties.devhubMcpEnabled) it.ignoringRequestMatchers(registration)
+        }
         http.logout { logout -> logout.addLogoutHandler { request, response, _ -> browserSessions.revoke(request, response) } }
         configureCors(http)
         http.oauth2Login { login ->
@@ -164,13 +180,21 @@ class SecurityConfig(
     fun passwordEncoder(): PasswordEncoder = PasswordEncoderFactories.createDelegatingPasswordEncoder()
 
     @Bean
-    fun registeredClients(encoder: PasswordEncoder): InMemoryRegisteredClientRepository {
+    fun registeredClients(encoder: PasswordEncoder): RegisteredClientRepository {
         val clients = mutableListOf(
             registeredClient(properties.client, encoder, OidcScopes.OPENID),
             registeredClient(properties.userClient, encoder, OidcScopes.OPENID, OidcScopes.EMAIL),
         )
         properties.devhub?.let { clients.add(registeredPublicClient(it)) }
-        return InMemoryRegisteredClientRepository(clients)
+        val configured = InMemoryRegisteredClientRepository(clients)
+        if (!properties.devhubMcpEnabled) return configured
+        return object : RegisteredClientRepository by configured {
+            override fun findByClientId(clientId: String): RegisteredClient? =
+                DevhubMcp.registeredClient(clientId) ?: configured.findByClientId(clientId)
+
+            override fun findById(id: String): RegisteredClient? =
+                DevhubMcp.registeredClient(id) ?: configured.findById(id)
+        }
     }
 
     private fun registeredPublicClient(client: AuthProperties.DevhubClient): RegisteredClient =
@@ -225,7 +249,7 @@ class SecurityConfig(
         val request = context.getAuthentication<OAuth2AuthorizationCodeRequestAuthenticationToken>()
         val principal = request.principal as? Authentication ?: return
         if (!principal.isAuthenticated || principal is AnonymousAuthenticationToken) return
-        if (!allowsClient(context.registeredClient.clientId, currentRoles(principal))) {
+        if (!allowsClient(context.registeredClient.clientId, principal, currentRoles(principal))) {
             throw OAuth2AuthorizationCodeRequestAuthenticationException(
                 OAuth2Error("access_denied"),
                 request,
@@ -233,17 +257,36 @@ class SecurityConfig(
         }
     }
 
-    private fun allowsClient(clientId: String, roles: Set<String>): Boolean = when (clientId) {
-        properties.client.id -> ADMIN_ROLE in roles
-        properties.devhub?.id -> USER_ROLE in roles || ADMIN_ROLE in roles
+    private fun validateMcpAuthorization(context: OAuth2AuthorizationCodeRequestAuthenticationContext) {
+        if (!isMcpClient(context.registeredClient.clientId)) return
+        val request = context.getAuthentication<OAuth2AuthorizationCodeRequestAuthenticationToken>()
+        if (request.redirectUri !in context.registeredClient.redirectUris) {
+            throw OAuth2AuthorizationCodeRequestAuthenticationException(OAuth2Error(OAuth2ErrorCodes.INVALID_REQUEST), null)
+        }
+        if (request.scopes != setOf(DevhubMcp.SCOPE)) {
+            throw OAuth2AuthorizationCodeRequestAuthenticationException(OAuth2Error(OAuth2ErrorCodes.INVALID_SCOPE), request)
+        }
+        if (request.additionalParameters[DevhubMcp.RESOURCE_PARAMETER] != DevhubMcp.RESOURCE) {
+            throw OAuth2AuthorizationCodeRequestAuthenticationException(OAuth2Error(DevhubMcp.INVALID_TARGET), request)
+        }
+    }
+
+    private fun isMcpClient(clientId: String): Boolean = properties.devhubMcpEnabled && DevhubMcp.isClient(clientId)
+
+    private fun allowsClient(clientId: String, principal: Authentication, roles: Set<String>): Boolean = when {
+        isMcpClient(clientId) -> subject(principal) == properties.adminGoogleSubject && ADMIN_ROLE in roles
+        clientId == properties.client.id -> ADMIN_ROLE in roles
+        clientId == properties.devhub?.id -> USER_ROLE in roles || ADMIN_ROLE in roles
         else -> USER_ROLE in roles
     }
 
-    private fun currentRoles(principal: Authentication): Set<String> = when (val user = principal.principal) {
-        is BrowserIdentity -> users.rolesFor(user.subject)
-        is GoogleUser -> users.rolesFor(user.subject)
-        else -> emptySet()
+    private fun subject(principal: Authentication): String? = when (val user = principal.principal) {
+        is BrowserIdentity -> user.subject
+        is GoogleUser -> user.subject
+        else -> null
     }
+
+    private fun currentRoles(principal: Authentication): Set<String> = subject(principal)?.let(users::rolesFor) ?: emptySet()
 
     @Bean
     fun authorizationServerSettings(): AuthorizationServerSettings =
@@ -254,15 +297,19 @@ class SecurityConfig(
         val principal = context.getPrincipal<Authentication>()
         if (context.tokenType == OAuth2TokenType.ACCESS_TOKEN) {
             val devhub = properties.devhub
-            val audience = if (context.registeredClient.clientId == devhub?.id) devhub.apiAudience else properties.apiAudience
-            context.claims.audience(listOf(audience))
             val clientId = context.registeredClient.clientId
             val browserIdentity = principal.principal as? BrowserIdentity
             val roles = currentRoles(principal)
-            if (!allowsClient(clientId, roles) || (browserIdentity != null && !sessionRepository.isActive(browserIdentity.sessionId))) {
+            if (!allowsClient(clientId, principal, roles) || (browserIdentity != null && !sessionRepository.isActive(browserIdentity.sessionId))) {
                 throw OAuth2AuthenticationException(OAuth2Error("invalid_grant"))
             }
-            context.claims.claim("roles", if (clientId == properties.client.id || clientId == devhub?.id) roles.sorted() else listOf(USER_ROLE))
+            if (isMcpClient(clientId)) {
+                customizeMcpToken(context)
+            } else {
+                val audience = if (clientId == devhub?.id) devhub.apiAudience else properties.apiAudience
+                context.claims.audience(listOf(audience))
+                context.claims.claim("roles", if (clientId == properties.client.id || clientId == devhub?.id) roles.sorted() else listOf(USER_ROLE))
+            }
         } else if (context.tokenType.value == OidcParameterNames.ID_TOKEN && OidcScopes.EMAIL in context.authorizedScopes) {
             val email = when (val user = principal.principal) {
                 is BrowserIdentity -> user.email
@@ -272,6 +319,18 @@ class SecurityConfig(
             context.claims.claim("email", email)
             context.claims.claim("email_verified", true)
         }
+    }
+
+    private fun customizeMcpToken(context: JwtEncodingContext) {
+        val request = context.authorization?.getAttribute<OAuth2AuthorizationRequest>(OAuth2AuthorizationRequest::class.java.name)
+        val exchange = context.getAuthorizationGrant<Authentication>() as? OAuth2AuthorizationCodeAuthenticationToken
+        if (request?.additionalParameters?.get(DevhubMcp.RESOURCE_PARAMETER) != DevhubMcp.RESOURCE ||
+            exchange?.additionalParameters?.get(DevhubMcp.RESOURCE_PARAMETER) != DevhubMcp.RESOURCE
+        ) throw OAuth2AuthenticationException(OAuth2Error(DevhubMcp.INVALID_TARGET))
+
+        context.claims.audience(listOf(DevhubMcp.RESOURCE))
+        context.claims.claim("scope", DevhubMcp.SCOPE)
+        context.claims.claim("roles", listOf(ADMIN_ROLE))
     }
 
     @Bean

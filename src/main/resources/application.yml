@@ -26,6 +26,8 @@ auth:
     redirect-uri: ${AUTH_DEVHUB_CLIENT_REDIRECT_URI}
     api-audience: ${AUTH_DEVHUB_API_AUDIENCE:devhub-api}
     origin: ${AUTH_DEVHUB_ORIGIN}
+  devhub-mcp:
+    enabled: ${AUTH_DEVHUB_MCP_ENABLED:false}
   google:
     admin-subject: ${AUTH_ADMIN_GOOGLE_SUB:}
     client-id: ${GOOGLE_CLIENT_ID}
