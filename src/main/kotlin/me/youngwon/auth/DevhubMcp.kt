@@ -19,6 +19,8 @@ import java.io.InputStream
 import java.time.Duration
 
 internal object DevhubMcp {
+    val accessLifetime = Duration.ofHours(24)
+    val refreshLifetime = Duration.ofDays(30)
     const val REGISTRATION_PATH = "/oauth2/register/devhub-mcp"
     const val RESOURCE_PARAMETER = "resource"
     const val RESOURCE = "https://devhub-api.youngwon.me/mcp"
@@ -41,10 +43,12 @@ internal object DevhubMcp {
             .clientName("Orca")
             .clientAuthenticationMethod(ClientAuthenticationMethod.NONE)
             .authorizationGrantType(AuthorizationGrantType.AUTHORIZATION_CODE)
+            .authorizationGrantType(AuthorizationGrantType.REFRESH_TOKEN)
             .redirectUri("http://127.0.0.1:$port/callback")
             .scope(SCOPE)
             .clientSettings(ClientSettings.builder().requireProofKey(true).build())
-            .tokenSettings(TokenSettings.builder().accessTokenTimeToLive(Duration.ofMinutes(5)).build())
+            .tokenSettings(TokenSettings.builder().accessTokenTimeToLive(accessLifetime)
+                .refreshTokenTimeToLive(refreshLifetime).reuseRefreshTokens(false).build())
             .build()
     }
 
@@ -68,8 +72,7 @@ internal class DevhubMcpRegistration(private val json: JsonMapper) {
         val clientId = DevhubMcp.clientId(callback) ?: return error("invalid_redirect_uri")
         val authorizationCode = AuthorizationGrantType.AUTHORIZATION_CODE.value
         val grants = request.strings("grant_types")?.sorted()
-        // Orca requests refresh support but accepts an authorization-code-only registration.
-        if ((grants != listOf(authorizationCode) && grants != listOf(authorizationCode, AuthorizationGrantType.REFRESH_TOKEN.value)) ||
+        if (grants != listOf(authorizationCode, AuthorizationGrantType.REFRESH_TOKEN.value) ||
             request.path("token_endpoint_auth_method").asString() != ClientAuthenticationMethod.NONE.value ||
             request.strings("response_types") != listOf("code") ||
             (request.has("scope") && request.path("scope").asString() != DevhubMcp.SCOPE)
@@ -79,7 +82,7 @@ internal class DevhubMcpRegistration(private val json: JsonMapper) {
             "client_id" to clientId,
             "client_name" to "Orca",
             "redirect_uris" to listOf(callback),
-            "grant_types" to listOf(authorizationCode),
+            "grant_types" to grants,
             "response_types" to listOf("code"),
             "token_endpoint_auth_method" to ClientAuthenticationMethod.NONE.value,
             "scope" to DevhubMcp.SCOPE,

@@ -126,14 +126,34 @@ Orca는 로그인 시 자신이 연 `http://127.0.0.1:<port>/callback` 하나를
 교환에서 `resource=https://devhub-api.youngwon.me/mcp`를 확인하고, 설정된 Google
 사용자가 현재 DB에서 `ADMIN`을 보유할 때만 토큰을 발급합니다. 토큰의 `aud`는 이
 리소스 URL 하나이며 `scope`는 문자열 `devhub:drafts:read`, `roles`는 `["ADMIN"]`,
-`sub`는 `google:<Google sub>`입니다. 액세스 토큰은 5분 후 만료되며 Orca에서 다시
-로그인합니다. 유효한 중앙 브라우저 세션이 있으면 기존 로그인을 재사용합니다.
+`sub`는 `google:<Google sub>`입니다. MCP 액세스 토큰은 24시간 동안 유효합니다.
+
+0.0.9에서 연결했다면 배포 후 Orca의 DevHub MCP에서 한 번 로그아웃한 뒤 개인 관리자
+계정으로 다시 로그인하세요. 이전 연결에는 갱신 자격이 없습니다. 유효한 중앙 세션은
+재사용됩니다. DCR은 `authorization_code`와 `refresh_token`을 함께 등록합니다.
+공개 클라이언트 ID는 포트로 복원하므로 서버 재시작이나 등록 시점에 따른 만료가 없습니다.
+
+Orca 1.4.309는 저장된 발급 시각과 `expires_in`을 기준으로 만료 60초 전부터 다음 사용 시
+자동 갱신하며, 401을 받은 경우에도 갱신을 시도합니다. `POST /oauth2/token`에 폼으로
+`grant_type=refresh_token`, `client_id`, `refresh_token`, 기존 `resource`를 보냅니다.
+`scope`는 생략하거나 기존 읽기 값만 허용합니다. 응답의 `access_token`, `token_type`,
+`expires_in=86400`, `scope`, 새 `refresh_token`을 저장합니다. 24시간이 지난 뒤 Orca를
+다시 열고 초안 조회 시 브라우저 없이 토큰 요청과 MCP 호출이 모두 200인지 확인합니다.
+요청 본문, 인증 헤더와 초안 내용은 기록하지 않습니다.
+
+갱신 기한은 최초 발급 또는 마지막 성공 갱신부터 30일입니다. 기존 Oracle의 Flyway V3가
+발급 단위와 토큰 SHA-256 해시를 저장합니다. 갱신마다 현재 지정 관리자와 DB 역할을 확인하고
+행 잠금 안에서 토큰을 교체합니다. 사용한 토큰을 다시 제출하면 동시 요청을 포함해 해당
+로그인의 모든 후속 갱신이 차단됩니다. Orca 연결 해제 시 `POST /oauth2/revoke`로
+갱신 토큰과 클라이언트 ID를 보내 같은 로그인을 폐기합니다. 중앙 브라우저 로그아웃과
+MCP 연결 해제는 독립적입니다. 폐기나 역할 회수 전 발급한 JWT는 만료까지 최대 24시간
+유효하므로 즉시 차단해야 하면 게이트웨이에서도 접근을 차단하세요.
 
 운영 게이트웨이는 MCP의 `401` 응답에서 보호 리소스 메타데이터 URL
 `https://devhub-api.youngwon.me/.well-known/oauth-protected-resource/mcp`를 알려주고,
 메타데이터는 발급자 `https://auth.youngwon.me`, MCP 리소스와 읽기 scope를 광고해야 합니다.
 게이트웨이와 DevHub API는 발급자의 서명, 만료, MCP audience, 읽기 scope와 지정 관리자
-계약을 적용합니다. 배포에는 발급자의 discovery, 등록, 인가, 토큰 및 JWKS 경로 공개가
+계약을 적용합니다. 배포에는 발급자의 discovery, 등록, 인가, 토큰, 폐기 및 JWKS 경로 공개가
 필요합니다.
 
 </details>
@@ -148,7 +168,7 @@ Orca는 로그인 시 자신이 연 `http://127.0.0.1:<port>/callback` 하나를
 - 운영 쿠키 `__Host-youngwon-sso`의 검증값은 해시로 Oracle에 저장합니다. 유휴 기한은 24시간, 최초 로그인부터의 절대 기한은 7일입니다. 12시간 뒤 첫 인가에서 검증값을 교체하며 이전 값은 최대 30초간 허용합니다.
 - 앱은 최상위 브라우저 탐색에서 `prompt=none`을 한 번 시도할 수 있습니다. 세션이 없거나 `id_token_hint`의 사용자가 달라지면 `login_required`, 클라이언트에 필요한 역할이 없으면 `access_denied`가 반환됩니다. 실패 시 자동 재시도를 멈추고 사용자가 로그인하거나 계정을 선택할 수 있게 합니다.
 - `prompt=select_account`로 Google 계정 선택을 시작합니다. 성공 시 이전 중앙 세션을 철회하고, 취소 시 원래 `state`와 `access_denied`를 반환하며 기존 세션을 유지합니다.
-- 공통 로그아웃은 등록 Origin에서 `POST /session/logout`에 `credentials: "include"`와 `X-Auth-Session: logout`을 보냅니다. `204`를 받으면 앱도 자체 쿠키나 토큰을 정리합니다. 이미 발급된 액세스 토큰은 최대 5분간 유효하고, 다른 기기와 Google 자체의 로그인은 유지됩니다.
+- 공통 로그아웃은 등록 Origin에서 `POST /session/logout`에 `credentials: "include"`와 `X-Auth-Session: logout`을 보냅니다. `204`를 받으면 앱도 자체 쿠키나 토큰을 정리합니다. 이미 발급된 웹 액세스 토큰은 최대 5분간 유효하고, 다른 기기와 Google 자체의 로그인은 유지됩니다.
 - Oracle의 중앙 세션은 서버 재시작 후에도 사용할 수 있습니다. 진행 중인 Google 인증과 교환 전 인가 코드는 재시작 후 다시 요청해야 합니다. 세션 종료 또는 만료 후에는 이미 받은 인가 코드도 교환할 수 없습니다. 새 토큰은 새 인가 코드로 받습니다.
 
 [세션 구현](src/main/kotlin/me/youngwon/auth/BrowserSessions.kt) · [만료와 교체](src/main/kotlin/me/youngwon/auth/BrowserSessionRepository.kt) · [세션 마이그레이션](src/main/resources/db/migration/V2__create_browser_sessions.sql)
