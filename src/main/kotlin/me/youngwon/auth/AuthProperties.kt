@@ -61,7 +61,8 @@ class AuthProperties(environment: Environment) {
             require(listOfNotNull(client.id, userClient.id, devhub?.id).none(DevhubMcp::isClient)) {
                 "The DevHub MCP client ID prefix is reserved."
             }
-            require(apiAudience != DevhubMcp.RESOURCE && devhub?.apiAudience != DevhubMcp.RESOURCE) {
+            val mcpAudiences = setOf(DevhubMcp.RESOURCE, DevhubMcp.SCRUM_RESOURCE)
+            require(apiAudience !in mcpAudiences && devhub?.apiAudience !in mcpAudiences) {
                 "The DevHub MCP audience is reserved."
             }
         }

@@ -46,7 +46,7 @@ internal class McpTokenFilter(
             request.parameterMap.any { (key, values) -> key !in allowed || values.size != 1 }
         ) return error("invalid_request")
         val client = request.getParameter("client_id").orEmpty()
-        if (DevhubMcp.registeredClient(client) == null) return error("invalid_client")
+        val registration = DevhubMcp.registeredClient(client) ?: return error("invalid_client")
         val token = request.getParameter(if (revoke) "token" else "refresh_token")
         if (token.isNullOrBlank()) return error("invalid_request")
         if (revoke) {
@@ -54,10 +54,13 @@ internal class McpTokenFilter(
             response.status = 200
             return
         }
-        if (request.getParameter("resource") != DevhubMcp.RESOURCE) return error(DevhubMcp.INVALID_TARGET)
+        val resource = DevhubMcp.resourceFor(registration.scopes) ?: return error("invalid_client")
+        if (request.getParameter("resource") != resource) return error(DevhubMcp.INVALID_TARGET)
         val scopes = request.getParameter("scope")?.let { DevhubMcp.parse(it) ?: return error("invalid_scope") }
         val result = try {
-            grants.rotate(client, token, scopes, ::sign) ?: return error("invalid_grant")
+            grants.rotate(registration, token, scopes) { subject, now, scope ->
+                sign(subject, now, scope, resource)
+            } ?: return error("invalid_grant")
         } catch (_: McpRefreshGrants.InvalidRefreshScope) {
             return error("invalid_scope")
         }
@@ -65,10 +68,10 @@ internal class McpTokenFilter(
         json.writeValue(response.outputStream, result)
     }
 
-    private fun sign(subject: String, now: Instant, scope: String): String {
+    private fun sign(subject: String, now: Instant, scope: String, resource: String): String {
         val claims = JwtClaimsSet.builder().issuer(issuer).subject("google:$subject")
             .issuedAt(now).notBefore(now).expiresAt(now.plus(DevhubMcp.accessLifetime))
-            .id(UUID.randomUUID().toString()).audience(listOf(DevhubMcp.RESOURCE))
+            .id(UUID.randomUUID().toString()).audience(listOf(resource))
             .claim("scope", scope).claim("roles", listOf("ADMIN")).build()
         return encoder.encode(JwtEncoderParameters.from(claims)).tokenValue
     }

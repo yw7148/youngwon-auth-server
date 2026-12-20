@@ -362,7 +362,7 @@ class GoogleLoginFlowTests @Autowired constructor(
                 for (path in listOf("oauth-authorization-server", "openid-configuration")) {
                     val discovery = json.readTree(get(URI.create("$otherOrigin/.well-known/$path")).body())
                     assertThat(discovery.has("registration_endpoint")).isFalse()
-                    assertThat(discovery.path("scopes_supported").map { it.asString() }).doesNotContain(DevhubMcp.SCOPE)
+                    assertThat(discovery.path("scopes_supported").map { it.asString() }).doesNotContainAnyElementsOf(DevhubMcp.supportedScopes)
                 }
                 assertThat(registerOrca("http://127.0.0.1:49152/callback", otherOrigin).statusCode()).isGreaterThanOrEqualTo(300)
                 // Compare against Spring's unmodified token and revoke chains on the disabled instance.
@@ -567,10 +567,154 @@ class GoogleLoginFlowTests @Autowired constructor(
         return http.send(request, HttpResponse.BodyHandlers.ofString())
     }
 
+    private val scrumResource = "https://devhub-api.youngwon.me/mcp/scrum"
+    private val scrumScope = "devhub:scrums:read devhub:scrums:write"
+
+    private fun scrumClient(scope: String = scrumScope): String {
+        val response = registerOrca(mcpCallback, scope = scope)
+        assertThat(response.statusCode()).isEqualTo(201)
+        val registration = json.readTree(response.body())
+        assertThat(registration["scope"].asString().split(" ")).containsExactlyInAnyOrderElementsOf(scope.split(" "))
+        return registration["client_id"].asString()
+    }
+
+    private fun scrumRequest(client: String, scope: String = scrumScope, resource: String = scrumResource) =
+        mcpAuthorization(client, mcpCallback, mapOf("scope" to scope, "resource" to resource))
+
+    private fun scrumCode(client: String, scopes: Set<String> = DevhubMcp.scrumScopes): String {
+        val page = redirect(get(scrumRequest(client, DevhubMcp.format(scopes))))
+        assertThat(page.path).isEqualTo(McpConsent.PATH)
+        val html = get(page).body()
+        assertThat(html).contains(scrumResource, mcpCallback, "스크럼 회의와 진행 상황 조회", DevhubMcp.SCRUM_READ)
+            .doesNotContain("초안", "공개", "devhub:drafts:")
+        if (DevhubMcp.SCRUM_WRITE in scopes) {
+            assertThat(html).contains("스크럼 회의 진행", DevhubMcp.SCRUM_WRITE)
+        } else {
+            assertThat(html).doesNotContain("스크럼 회의 진행", DevhubMcp.SCRUM_WRITE)
+        }
+        val callback = redirect(decide(page, client, scopes))
+        assertThat(callback.toString().substringBefore('?')).isEqualTo(mcpCallback)
+        assertThat(query(callback)["state"]).isEqualTo("service-state")
+        return query(callback).getValue("code")
+    }
+
+    private fun checkScrumTokens(response: HttpResponse<String>, scope: String = scrumScope): String {
+        assertThat(response.statusCode()).isEqualTo(200)
+        val tokens = json.readTree(response.body())
+        assertThat(tokens["scope"].asString().split(" ")).containsExactlyInAnyOrderElementsOf(scope.split(" "))
+        assertThat(tokens.has("id_token")).isFalse()
+        val jwt = decoder().decode(tokens["access_token"].asString())
+        assertThat(jwt.audience).containsExactly(scrumResource)
+        assertThat(jwt.subject).isEqualTo("google:configured-admin-sub")
+        assertThat(jwt.getClaimAsStringList("roles")).containsExactly("ADMIN")
+        assertThat(jwt.claims["scope"]).isEqualTo(scope)
+        assertThat(Duration.between(jwt.issuedAt, jwt.expiresAt)).isEqualTo(Duration.ofHours(24))
+        return tokens["refresh_token"].asString()
+    }
+
+    @Test
+    fun `Scrum starts its own Google login and authorization codes stay bound to the registered client`() {
+        val client = scrumClient()
+        google.subject = "configured-admin-sub"
+        var next = scrumRequest(client)
+        repeat(5) { next = redirect(get(next)) }
+        assertThat(next.path).isEqualTo(McpConsent.PATH)
+        val callback = redirect(decide(next, client, DevhubMcp.scrumScopes))
+        val code = query(callback).getValue("code")
+        checkScrumTokens(token(code, client, null, mcpCallback, resource = scrumResource))
+
+        val draft = query(redirect(get(mcpAuthorization(mcpClient, mcpCallback)))).getValue("code")
+        val scrum = scrumCode(client)
+        for (response in listOf(
+            token(draft, client, null, mcpCallback, resource = scrumResource),
+            token(scrum, mcpClient, null, mcpCallback, resource = DevhubMcp.RESOURCE),
+        )) {
+            assertThat(response.statusCode()).isIn(400, 401)
+            assertThat(json.readTree(response.body()).has("access_token")).isFalse()
+        }
+    }
+
+    @Test
+    fun `Scrum registration and authorization isolate resources and require read for write`() {
+        val client = scrumClient()
+        val reader = scrumClient(DevhubMcp.SCRUM_READ)
+        assertThat(client).isEqualTo(scrumClient("devhub:scrums:write devhub:scrums:read"))
+        assertThat(client).isNotIn(reader, mcpClient)
+        assertThat(reader).isNotEqualTo(mcpClient)
+        val mixed = "$scrumScope ${DevhubMcp.SCOPE}"
+        for (scope in listOf(mixed, DevhubMcp.SCRUM_WRITE)) {
+            assertThat(registerOrca(mcpCallback, scope = scope).statusCode()).isEqualTo(400)
+        }
+        assertThat(registerOrca(mcpCallback, scope = scrumScope, resource = DevhubMcp.RESOURCE).statusCode()).isEqualTo(400)
+        assertThat(registerOrca(mcpCallback, scope = null, resource = scrumResource).statusCode()).isEqualTo(400)
+        google.subject = "configured-admin-sub"
+        login(ADMIN_CLIENT, ADMIN_CALLBACK, "openid")
+        for (request in listOf(
+            scrumRequest(mcpClient), scrumRequest(reader), mcpAuthorization(client, mcpCallback),
+            scrumRequest(client, mixed), scrumRequest(client, DevhubMcp.SCRUM_WRITE),
+        )) assertThat(query(redirect(get(request)))["error"]).isEqualTo("invalid_scope")
+        for (request in listOf(
+            scrumRequest(client, resource = DevhubMcp.RESOURCE), scrumRequest(mcpClient, DevhubMcp.SCOPE),
+            URI.create("${scrumRequest(client)}&resource=${DevhubMcp.RESOURCE}"),
+        )) assertThat(query(redirect(get(request)))["error"]).isEqualTo("invalid_target")
+        val page = redirect(get(scrumRequest(client)))
+        val denied = decide(page, client, setOf(DevhubMcp.SCRUM_WRITE))
+        assertThat(query(redirect(denied))["error"]).isEqualTo("access_denied")
+    }
+
+    @Test
+    fun `Scrum code exchange rotation narrowing and retries cannot cross draft grants`() {
+        val draft = mcpTokens()["refresh_token"].asString()
+        val client = scrumClient()
+        val code = scrumCode(client)
+        fun exchange(resource: String, extra: String = "") = token(code, client, null, mcpCallback, resource = resource, extra = extra)
+        assertThat(exchange(DevhubMcp.RESOURCE).statusCode()).isEqualTo(400)
+        assertThat(exchange(scrumResource, "&resource=${DevhubMcp.RESOURCE}").statusCode()).isEqualTo(400)
+        assertThat(exchange(scrumResource, "&scope=${DevhubMcp.SCOPE}").statusCode()).isEqualTo(400)
+        assertThat(token(code, client, null, mcpCallback, "b".repeat(64), resource = scrumResource).statusCode()).isIn(400, 401)
+        val first = checkScrumTokens(exchange(scrumResource))
+        assertThat(exchange(scrumResource).statusCode()).isEqualTo(400)
+        fun renew(token: String, extra: String = "") = refresh(token, client, resource = scrumResource, extra = extra)
+        for (response in listOf(
+            refresh(first), refresh(first, client), renew(draft), refresh(draft, resource = scrumResource),
+            refresh(draft, extra = "&scope=${DevhubMcp.SCRUM_READ}"), renew(first, "&scope=${DevhubMcp.SCOPE}"),
+            renew(first, "&scope=${DevhubMcp.SCRUM_WRITE}"), renew(first, "&resource=${DevhubMcp.RESOURCE}"),
+        )) assertThat(response.statusCode()).isEqualTo(400)
+        val second = checkScrumTokens(renew(first))
+        assertThat(second != first).isTrue()
+        assertThat(checkScrumTokens(renew(first)) == second).isTrue()
+        val narrow = "&scope=${DevhubMcp.SCRUM_READ}"
+        val third = checkScrumTokens(renew(second, narrow), DevhubMcp.SCRUM_READ)
+        assertThat(renew(second).statusCode()).isEqualTo(400)
+        assertThat(checkScrumTokens(renew(second, narrow), DevhubMcp.SCRUM_READ) == third).isTrue()
+        assertThat(renew(first).statusCode()).isEqualTo(400)
+        assertThat(renew(third).statusCode()).isEqualTo(400)
+        val original = json.readTree(refresh(draft).body())
+        assertThat(decoder().decode(original["access_token"].asString()).audience).containsExactly(DevhubMcp.RESOURCE)
+    }
+
+    @Test
+    fun `Scrum reauthorization requires new consent and cannot expand a previous approval`() {
+        google.subject = "configured-admin-sub"
+        login(ADMIN_CLIENT, ADMIN_CALLBACK, "openid")
+        val client = scrumClient()
+        fun issue(code: String) = token(code, client, null, mcpCallback, resource = scrumResource)
+        val read = checkScrumTokens(issue(scrumCode(client, setOf(DevhubMcp.SCRUM_READ))), DevhubMcp.SCRUM_READ)
+        val write = checkScrumTokens(issue(scrumCode(client)))
+        val extra = "&" + form(mapOf("scope" to scrumScope))
+        assertThat(refresh(read, client, resource = scrumResource, extra = extra).statusCode()).isEqualTo(400)
+        checkScrumTokens(refresh(read, client, resource = scrumResource), DevhubMcp.SCRUM_READ)
+        val pending = scrumCode(client)
+        jdbc.update("DELETE FROM auth_user_roles WHERE role_id = (SELECT id FROM auth_roles WHERE name = 'ADMIN')")
+        assertThat(issue(pending).statusCode()).isEqualTo(400)
+        assertThat(refresh(write, client, resource = scrumResource).statusCode()).isEqualTo(400)
+        assertThat(query(redirect(get(scrumRequest(client))))["error"]).isEqualTo("access_denied")
+    }
+
     @Test
     fun `Orca consent isolates old and new connections across retries and 49 hours idle`() {
         val old = mcpTokens()["refresh_token"].asString()
-        val scopes = DevhubMcp.scopes
+        val scopes = DevhubMcp.draftScopes
         val scope = scopes.reversed().joinToString(" ")
         val registration = json.readTree(registerOrca(mcpCallback, scope = scope).body())
         val client = registration["client_id"].asString()
@@ -639,7 +783,7 @@ class GoogleLoginFlowTests @Autowired constructor(
         assertThat(refresh(old, extra = "&scope=devhub:drafts:write").statusCode()).isEqualTo(400)
         assertThat(json.readTree(refresh(old).body())["scope"].asString()).isEqualTo(DevhubMcp.SCOPE)
 
-        val all = DevhubMcp.format(DevhubMcp.scopes)
+        val all = DevhubMcp.format(DevhubMcp.draftScopes)
         val client = json.readTree(registerOrca(mcpCallback, scope = all).body())["client_id"].asString()
         val subset = setOf(DevhubMcp.SCOPE, DevhubMcp.WRITE)
         val request = mcpAuthorization(client, mcpCallback, mapOf("scope" to DevhubMcp.format(subset)))
@@ -661,7 +805,7 @@ class GoogleLoginFlowTests @Autowired constructor(
     fun `consent cannot survive a new browser session for the same admin`() {
         google.subject = "configured-admin-sub"
         login(ADMIN_CLIENT, ADMIN_CALLBACK, "openid")
-        val scope = DevhubMcp.format(DevhubMcp.scopes)
+        val scope = DevhubMcp.format(DevhubMcp.draftScopes)
         val client = json.readTree(registerOrca(mcpCallback, scope = scope).body())["client_id"].asString()
         val request = mcpAuthorization(client, mcpCallback, mapOf("scope" to scope))
         val stale = redirect(get(request))
@@ -669,23 +813,26 @@ class GoogleLoginFlowTests @Autowired constructor(
         jdbc.update("DELETE FROM auth_browser_sessions")
         login(ADMIN_CLIENT, ADMIN_CALLBACK, "openid")
         assertThat(get(stale).statusCode()).isEqualTo(400)
-        val denied = query(redirect(decide(stale, client, DevhubMcp.scopes)))
+        val denied = query(redirect(decide(stale, client, DevhubMcp.draftScopes)))
         assertThat(denied).containsEntry("error", "access_denied").doesNotContainKey("code")
         val fresh = redirect(get(request))
         assertThat(get(fresh).statusCode()).isEqualTo(200)
-        val code = query(redirect(decide(fresh, client, DevhubMcp.scopes))).getValue("code")
+        val code = query(redirect(decide(fresh, client, DevhubMcp.draftScopes))).getValue("code")
         assertThat(token(code, client, null, mcpCallback, resource = DevhubMcp.RESOURCE).statusCode()).isEqualTo(200)
     }
 
     @Test
     fun `ordinary users and unrelated admins cannot open elevated MCP consent`() {
-        val scope = DevhubMcp.format(DevhubMcp.scopes)
+        val scope = DevhubMcp.format(DevhubMcp.draftScopes)
         val client = json.readTree(registerOrca(mcpCallback, scope = scope).body())["client_id"].asString()
         val request = mcpAuthorization(client, mcpCallback, mapOf("scope" to scope))
+        val scrum = scrumRequest(scrumClient())
         login(USER_CLIENT, USER_CALLBACK, "openid email")
         assertThat(query(redirect(get(request)))["error"]).isEqualTo("access_denied")
+        assertThat(query(redirect(get(scrum)))["error"]).isEqualTo("access_denied")
         grantAdmin()
         assertThat(query(redirect(get(request)))["error"]).isEqualTo("access_denied")
+        assertThat(query(redirect(get(scrum)))["error"]).isEqualTo("access_denied")
     }
 
     @Test
@@ -842,7 +989,7 @@ class GoogleLoginFlowTests @Autowired constructor(
                 assertThat(discovery["registration_endpoint"].asString()).isEqualTo("$ISSUER${DevhubMcp.REGISTRATION_PATH}")
                 assertThat(discovery["code_challenge_methods_supported"].map { it.asString() }).containsExactly("S256")
                 assertThat(discovery["token_endpoint_auth_methods_supported"].map { it.asString() }).contains("none")
-                assertThat(discovery["scopes_supported"].map { it.asString() }).containsAll(DevhubMcp.scopes).doesNotContain("offline_access")
+                assertThat(discovery["scopes_supported"].map { it.asString() }).containsAll(DevhubMcp.supportedScopes).doesNotContain("offline_access")
             }
             val registration = registerOrca(callback)
             assertThat(registration.statusCode()).isEqualTo(201)
@@ -1127,7 +1274,7 @@ class GoogleLoginFlowTests @Autowired constructor(
     private fun registerOrca(
         callback: String, registrationOrigin: String = origin,
         grants: List<String> = listOf("authorization_code", "refresh_token"),
-        scope: String? = DevhubMcp.SCOPE,
+        scope: String? = DevhubMcp.SCOPE, resource: String? = null,
     ): HttpResponse<String> {
         val metadata = mapOf(
             "client_name" to "Orca",
@@ -1136,6 +1283,7 @@ class GoogleLoginFlowTests @Autowired constructor(
             "response_types" to listOf("code"),
             "token_endpoint_auth_method" to "none",
             "scope" to scope,
+            "resource" to resource,
         ).filterValues { it != null }
         val request = HttpRequest.newBuilder(URI.create("$registrationOrigin${DevhubMcp.REGISTRATION_PATH}"))
             .header("Content-Type", "application/json")
@@ -1184,7 +1332,7 @@ class GoogleLoginFlowTests @Autowired constructor(
     private fun token(
         code: String, client: String, secret: String?, callback: String,
         verifier: String = VERIFIER, requestOrigin: String? = null, tokenOrigin: String = origin,
-        resource: String? = null,
+        resource: String? = null, extra: String = "",
     ): HttpResponse<String> {
         val fields = mutableMapOf(
             "grant_type" to "authorization_code",
@@ -1202,7 +1350,7 @@ class GoogleLoginFlowTests @Autowired constructor(
             request.header("Authorization", "Basic $credentials")
         }
         requestOrigin?.let { request.header("Origin", it) }
-        return http.send(request.POST(HttpRequest.BodyPublishers.ofString(form(fields))).build(), HttpResponse.BodyHandlers.ofString())
+        return http.send(request.POST(HttpRequest.BodyPublishers.ofString(form(fields) + extra)).build(), HttpResponse.BodyHandlers.ofString())
     }
 
     private fun get(uri: URI, requestOrigin: String? = null, browser: HttpClient = http): HttpResponse<String> {

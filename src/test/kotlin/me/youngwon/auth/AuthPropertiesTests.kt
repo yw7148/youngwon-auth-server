@@ -71,9 +71,13 @@ class AuthPropertiesTests {
             assertThat(it.startupFailure).hasRootCauseMessage("Set AUTH_ADMIN_GOOGLE_SUB to enable DevHub MCP.")
         }
         val configured = enabled + ("AUTH_ADMIN_GOOGLE_SUB" to "fixture-admin")
-        withValues(configured + ("AUTH_API_AUDIENCE" to DevhubMcp.RESOURCE)) {
-            assertThat(it).hasFailed()
-            assertThat(it.startupFailure).hasRootCauseMessage("The DevHub MCP audience is reserved.")
+        for (resource in listOf(DevhubMcp.RESOURCE, DevhubMcp.SCRUM_RESOURCE)) {
+            for (setting in listOf("AUTH_API_AUDIENCE", "AUTH_DEVHUB_API_AUDIENCE")) {
+                withValues(configured + devhubValues + (setting to resource)) {
+                    assertThat(it).hasFailed()
+                    assertThat(it.startupFailure).hasRootCauseMessage("The DevHub MCP audience is reserved.")
+                }
+            }
         }
         withValues(configured) {
             assertThat(it).hasNotFailed()
