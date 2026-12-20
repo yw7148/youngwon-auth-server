@@ -41,7 +41,8 @@ internal class McpConsent(private val authorizations: OAuth2AuthorizationService
         // Only Spring's pending authorization determines the callback and permissions shown.
         val pending = authorizations.findByToken(state, OAuth2TokenType("state"))
         val request = pending?.getAttribute<OAuth2AuthorizationRequest>(OAuth2AuthorizationRequest::class.java.name)
-        if (request == null || !pending.sameBrowserSession(principal) || !DevhubMcp.isClient(request.clientId)) {
+        val resource = request?.scopes?.let(DevhubMcp::resourceFor)
+        if (resource == null || !pending.sameBrowserSession(principal) || !DevhubMcp.isClient(request.clientId)) {
             response.status = 400
             return "승인 요청이 만료되었습니다. 앱에서 다시 연결해 주세요."
         }
@@ -52,6 +53,8 @@ internal class McpConsent(private val authorizations: OAuth2AuthorizationService
             DevhubMcp.SCOPE to "비공개 초안 조회",
             DevhubMcp.WRITE to "비공개 초안 작성 및 수정",
             DevhubMcp.PUBLISH to "선택한 버전 공개",
+            DevhubMcp.SCRUM_READ to "스크럼 회의와 진행 상황 조회",
+            DevhubMcp.SCRUM_WRITE to "스크럼 회의 진행 및 기록 수정",
         )
         val permissions = labels.filterKeys(request.scopes::contains)
         fun field(name: String, value: String) =
@@ -73,7 +76,7 @@ internal class McpConsent(private val authorizations: OAuth2AuthorizationService
               form:first-of-type button { background: #164bb0; color: white }
             </style>
             <main><h1>DevHub MCP 연결을 허용할까요?</h1>
-            <p>대상 · ${DevhubMcp.RESOURCE}</p>
+            <p>대상 · $resource</p>
             <p>요청 앱 · ${HtmlUtils.htmlEscape(requireNotNull(request.redirectUri))} (신원 미확인)</p>
             <ul>${permissions.values.joinToString("") { "<li>$it</li>" }}</ul>
             <form method="post" action="/oauth2/authorize">$common

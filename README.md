@@ -122,18 +122,28 @@ Orca는 로그인 시 자신이 연 `http://127.0.0.1:<port>/callback` 하나를
 등록 결과의 공개 클라이언트는 해당 콜백과 Authorization Code + PKCE(S256)를 사용합니다.
 콜백, grant 유형과 등록 범위가 같으면 같은 클라이언트 ID를 반환합니다. [Orca MCP 공식 문서](https://orca.dev/docs/agents/mcp-servers)
 
-기존 Google 로그인과 중앙 브라우저 세션을 사용합니다. 발급자는 인가 요청과 코드
-교환에서 `resource=https://devhub-api.youngwon.me/mcp`를 확인하고, 설정된 Google
+기존 Google 로그인과 중앙 브라우저 세션을 사용합니다. 발급자는 인가 요청, 코드
+교환과 갱신에서 아래의 `resource` 하나를 확인하고, 설정된 Google
 사용자가 현재 DB에서 `ADMIN`을 보유할 때만 토큰을 발급합니다. 토큰의 `aud`는 이
 리소스 URL 하나이며 `scope`는 공백으로 구분한 권한 문자열, `roles`는 `["ADMIN"]`,
 `sub`는 `google:<Google sub>`입니다. MCP 액세스 토큰은 24시간 동안 유효합니다.
 
 Orca 1.4.309는 초기 401의 `WWW-Authenticate`에 있는 `scope`를 우선하고, 없으면
 보호 리소스 메타데이터의 `scopes_supported`를 공백으로 연결해 등록과 인가에 사용합니다.
-두 곳에 `devhub:drafts:read`(조회), `devhub:drafts:write`(작성·수정),
-`devhub:drafts:publish`(공개)를 광고합니다. 순서는 무관합니다. 등록 시 범위를 생략하거나
-기존 ID를 사용하면 읽기만 허용합니다. 기존 연결은 자동으로 확대되지 않습니다.
-쓰기나 공개를 사용하려면 Orca에서 다시 연결한 후 `/oauth2/devhub-consent`에서 대상과
+게이트웨이는 각 경로에서 해당 리소스의 권한만 광고합니다. 발급자 discovery에는 두 리소스의
+권한을 모두 표시하지만 한 번의 등록이나 인가에서 두 종류를 섞을 수 없습니다.
+
+| 연결 | `resource` 및 `aud` | 권한 |
+| --- | --- | --- |
+| 초안 | `https://devhub-api.youngwon.me/mcp` | `devhub:drafts:read`(조회), `devhub:drafts:write`(작성·수정), `devhub:drafts:publish`(공개) |
+| Tempo - Scrum PM | `https://devhub-api.youngwon.me/mcp/scrum` | `devhub:scrums:read`(조회), `devhub:scrums:write`(회의 진행, 조회 필수) |
+
+등록 시 범위를 생략하면 기존 초안 조회 전용 ID를 반환합니다. 스크럼은 같은 등록 엔드포인트에서
+`scope=devhub:scrums:read devhub:scrums:write`로 새로 연결합니다. 조회만 필요하면
+`devhub:scrums:read`만 요청할 수 있습니다. 등록과 인가 모두 권한 순서는 무관합니다.
+같은 콜백을 사용해도 초안과 스크럼은 클라이언트 ID와 갱신 자격이 서로 다릅니다.
+기존 연결은 자동으로 확대되지 않습니다. 스크럼 연결이나 초안 작성·공개를 요청하면
+`/oauth2/devhub-consent`에서 대상과
 요청 권한을 확인하고 허용하세요. 포트와 앱 이름만으로 요청 앱의 신원을 보증할 수 없으므로
 직접 연결을 시작했을 때만 승인하세요. 같은 포트를 재사용해도 새 연결마다 승인을 받습니다.
 
@@ -170,7 +180,8 @@ MCP 연결 해제는 독립적입니다. 폐기나 역할 회수 전 발급한 J
 
 운영 게이트웨이는 MCP의 `401` 응답에서 보호 리소스 메타데이터 URL
 `https://devhub-api.youngwon.me/.well-known/oauth-protected-resource/mcp`를 알려주고,
-메타데이터는 발급자 `https://auth.youngwon.me`, MCP 리소스와 위 세 scope를 광고해야 합니다.
+스크럼 경로에서는 `https://devhub-api.youngwon.me/.well-known/oauth-protected-resource/mcp/scrum`을
+알려줍니다. 각 메타데이터에는 발급자 `https://auth.youngwon.me`와 해당 리소스 및 권한을 표시합니다.
 게이트웨이와 DevHub API는 발급자의 서명, 만료, MCP audience, 도구별 scope와 지정 관리자
 계약을 적용합니다. 배포에는 발급자의 discovery, 등록, 인가, 승인, 토큰, 폐기 및 JWKS 경로 공개가
 필요합니다.

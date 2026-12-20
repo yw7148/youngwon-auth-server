@@ -125,7 +125,7 @@ class SecurityConfig(
                     endpoint.providerConfigurationCustomizer { metadata ->
                         metadata.tokenEndpointAuthenticationMethods(::addPublicClientAuthentication)
                         mcpRegistrationEndpoint?.let {
-                            metadata.clientRegistrationEndpoint(it).scopes { scopes -> scopes.addAll(DevhubMcp.scopes) }
+                            metadata.clientRegistrationEndpoint(it).scopes { scopes -> scopes.addAll(DevhubMcp.supportedScopes) }
                             metadata.tokenRevocationEndpointAuthenticationMethods(::addPublicClientAuthentication)
                         }
                     }
@@ -135,7 +135,7 @@ class SecurityConfig(
                 endpoint.authorizationServerMetadataCustomizer { metadata ->
                     metadata.tokenEndpointAuthenticationMethods(::addPublicClientAuthentication)
                     mcpRegistrationEndpoint?.let {
-                        metadata.clientRegistrationEndpoint(it).scopes { scopes -> scopes.addAll(DevhubMcp.scopes) }
+                        metadata.clientRegistrationEndpoint(it).scopes { scopes -> scopes.addAll(DevhubMcp.supportedScopes) }
                         metadata.tokenRevocationEndpointAuthenticationMethods(::addPublicClientAuthentication)
                     }
                 }
@@ -150,7 +150,10 @@ class SecurityConfig(
                             if (!isMcpClient(client)) return@setAuthorizationConsentCustomizer
                             val consent = context.getAuthentication<OAuth2AuthorizationConsentAuthenticationToken>()
                             val principal = consent.principal as Authentication
-                            if (!context.authorization.sameBrowserSession(principal) ||
+                            val resource = DevhubMcp.resourceFor(consent.scopes)
+                            val target = consent.additionalParameters[DevhubMcp.RESOURCE_PARAMETER]
+                            if (resource == null || (target != null && target != resource) ||
+                                !context.authorization.sameBrowserSession(principal) ||
                                 !allowsClient(client, principal, currentRoles(principal))
                             ) {
                                 // Spring consumes the pending request and returns access_denied before issuing a code.
@@ -313,10 +316,11 @@ class SecurityConfig(
         if (request.redirectUri !in context.registeredClient.redirectUris) {
             throw OAuth2AuthorizationCodeRequestAuthenticationException(OAuth2Error(OAuth2ErrorCodes.INVALID_REQUEST), null)
         }
-        if (request.scopes.isEmpty() || !DevhubMcp.scopes.containsAll(request.scopes)) {
+        val resource = DevhubMcp.resourceFor(request.scopes)
+        if (resource == null || !context.registeredClient.scopes.containsAll(request.scopes)) {
             throw OAuth2AuthorizationCodeRequestAuthenticationException(OAuth2Error(OAuth2ErrorCodes.INVALID_SCOPE), request)
         }
-        if (request.additionalParameters[DevhubMcp.RESOURCE_PARAMETER] != DevhubMcp.RESOURCE) {
+        if (request.additionalParameters[DevhubMcp.RESOURCE_PARAMETER] != resource) {
             throw OAuth2AuthorizationCodeRequestAuthenticationException(OAuth2Error(DevhubMcp.INVALID_TARGET), request)
         }
     }
@@ -374,11 +378,18 @@ class SecurityConfig(
     private fun customizeMcpToken(context: JwtEncodingContext) {
         val request = context.authorization?.getAttribute<OAuth2AuthorizationRequest>(OAuth2AuthorizationRequest::class.java.name)
         val exchange = context.getAuthorizationGrant<Authentication>() as? OAuth2AuthorizationCodeAuthenticationToken
-        if (request?.additionalParameters?.get(DevhubMcp.RESOURCE_PARAMETER) != DevhubMcp.RESOURCE ||
-            exchange?.additionalParameters?.get(DevhubMcp.RESOURCE_PARAMETER) != DevhubMcp.RESOURCE
+        val resource = DevhubMcp.resourceFor(context.authorizedScopes)
+            ?: throw OAuth2AuthenticationException(OAuth2Error(OAuth2ErrorCodes.INVALID_SCOPE))
+        if (request?.additionalParameters?.get(DevhubMcp.RESOURCE_PARAMETER) != resource ||
+            exchange?.additionalParameters?.get(DevhubMcp.RESOURCE_PARAMETER) != resource
         ) throw OAuth2AuthenticationException(OAuth2Error(DevhubMcp.INVALID_TARGET))
+        exchange.additionalParameters["scope"]?.let {
+            if (it !is String || DevhubMcp.parse(it) != context.authorizedScopes) {
+                throw OAuth2AuthenticationException(OAuth2Error(OAuth2ErrorCodes.INVALID_SCOPE))
+            }
+        }
 
-        context.claims.audience(listOf(DevhubMcp.RESOURCE))
+        context.claims.audience(listOf(resource))
         context.claims.claim("scope", DevhubMcp.format(context.authorizedScopes))
         context.claims.claim("roles", listOf(ADMIN_ROLE))
     }

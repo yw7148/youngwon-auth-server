@@ -24,27 +24,43 @@ internal object DevhubMcp {
     const val REGISTRATION_PATH = "/oauth2/register/devhub-mcp"
     const val RESOURCE_PARAMETER = "resource"
     const val RESOURCE = "https://devhub-api.youngwon.me/mcp"
+    const val SCRUM_RESOURCE = "$RESOURCE/scrum"
     const val SCOPE = "devhub:drafts:read"
     const val WRITE = "devhub:drafts:write"
     const val PUBLISH = "devhub:drafts:publish"
-    private val scopeCodes = mapOf(SCOPE to "r", WRITE to "w", PUBLISH to "p")
-    val scopes = scopeCodes.keys
+    const val SCRUM_READ = "devhub:scrums:read"
+    const val SCRUM_WRITE = "devhub:scrums:write"
+    private val draftCodes = mapOf(SCOPE to "r", WRITE to "w", PUBLISH to "p")
+    private val scrumCodes = mapOf(SCRUM_READ to "s", SCRUM_WRITE to "m")
+    private val scopeCodes = draftCodes + scrumCodes
+    val draftScopes = draftCodes.keys
+    val scrumScopes = scrumCodes.keys
+    val supportedScopes = scopeCodes.keys
 
-    fun parse(value: String): Set<String>? = value.split(' ').toSet().takeIf { scopes.containsAll(it) }
-    fun format(values: Set<String>): String = scopes.filter { it in values }.joinToString(" ")
+    // A registration, consent or grant always identifies exactly one resource, even when narrowed.
+    fun resourceFor(values: Set<String>): String? = when {
+        values.isEmpty() -> null
+        draftScopes.containsAll(values) -> RESOURCE
+        SCRUM_READ in values && scrumScopes.containsAll(values) -> SCRUM_RESOURCE
+        else -> null
+    }
+
+    fun parse(value: String): Set<String>? = value.split(' ').toSet().takeIf { resourceFor(it) != null }
+    fun format(values: Set<String>): String = supportedScopes.filter { it in values }.joinToString(" ")
 
     const val INVALID_TARGET = "invalid_target"
     private const val CLIENT_ID_PREFIX = "devhub-mcp-orca-"
     private const val PORT_PATTERN = "[1-9][0-9]{0,4}"
     private val callbackPattern = Regex("http://127\\.0\\.0\\.1:($PORT_PATTERN)/callback")
     private const val CODE_ONLY = "-code"
-    private val clientPattern = Regex("$CLIENT_ID_PREFIX($PORT_PATTERN)(-[rwp]{1,3})?(?:$CODE_ONLY)?")
+    private val clientPattern = Regex("$CLIENT_ID_PREFIX($PORT_PATTERN)(-(?:[rwp]{1,3}|sm?))?(?:$CODE_ONLY)?")
 
     fun isClient(clientId: String): Boolean = clientId.startsWith(CLIENT_ID_PREFIX)
 
     // Existing port-based IDs always mean read-only. Encode other registrations in canonical order.
     fun clientId(callback: String, refresh: Boolean = true, requested: Set<String> = setOf(SCOPE)): String? =
         port(callbackPattern, callback)?.let {
+            if (resourceFor(requested) == null) return null
             val codes = scopeCodes.filterKeys(requested::contains).values.joinToString("")
             val suffix = if (codes == "r") "" else "-$codes"
             "$CLIENT_ID_PREFIX$it$suffix" + if (refresh) "" else CODE_ONLY
@@ -92,6 +108,11 @@ internal class DevhubMcpRegistration(private val json: JsonMapper) {
         val scopes = if (!request.has("scope")) setOf(DevhubMcp.SCOPE)
             else request.path("scope").takeIf { it.isString }?.asString()?.let(DevhubMcp::parse)
                 ?: return error("invalid_client_metadata")
+        request[DevhubMcp.RESOURCE_PARAMETER]?.let { resource ->
+            if (!resource.isString || resource.asString() != DevhubMcp.resourceFor(scopes)) {
+                return error("invalid_client_metadata")
+            }
+        }
         val clientId = DevhubMcp.clientId(callback, refresh, scopes) ?: return error("invalid_redirect_uri")
         if ((!refresh && grants != listOf(authorizationCode)) ||
             request.path("token_endpoint_auth_method").asString() != ClientAuthenticationMethod.NONE.value ||

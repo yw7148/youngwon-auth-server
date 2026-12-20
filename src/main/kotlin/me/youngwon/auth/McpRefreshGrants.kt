@@ -2,6 +2,7 @@ package me.youngwon.auth
 
 import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.scheduling.annotation.Scheduled
+import org.springframework.security.oauth2.server.authorization.client.RegisteredClient
 import org.springframework.stereotype.Repository
 import org.springframework.transaction.annotation.Transactional
 import java.security.MessageDigest
@@ -36,9 +37,11 @@ class McpRefreshGrants(
     }
 
     @Transactional
-    fun rotate(client: String, token: String, requested: Set<String>?, sign: (String, Instant, String) -> String): Map<String, Any>? {
+    fun rotate(
+        client: RegisteredClient, token: String, requested: Set<String>?, sign: (String, Instant, String) -> String,
+    ): Map<String, Any>? {
         val digest = hash(token)
-        val id = lock(client, digest) ?: return null
+        val id = lock(client.clientId, digest) ?: return null
         // Read after acquiring the family lock so a waiting contender sees the committed rotation.
         val now = Instant.now()
         val grant = jdbc.query(
@@ -52,7 +55,8 @@ class McpRefreshGrants(
             delete(id)
             return null
         }
-        val approved = requireNotNull(DevhubMcp.parse(grant.approved))
+        val approved = DevhubMcp.parse(grant.approved) ?: return null
+        if (!client.scopes.containsAll(approved)) return null
         if (requested != null && !approved.containsAll(requested)) throw InvalidRefreshScope()
         val scope = DevhubMcp.format(requested ?: approved)
         if (!MessageDigest.isEqual(grant.current, digest)) {
